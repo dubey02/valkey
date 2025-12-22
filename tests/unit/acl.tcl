@@ -922,6 +922,8 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
         assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
+        r config resetstat
+        assert_equal 0 [s acl_access_denied_auth]
     }
 
     # If a user try to access an unauthorized command the metric increases
@@ -938,6 +940,8 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_cmd] eq [expr $current_invalid_cmd_accesses + 1]}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
         assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
+        r config resetstat
+        assert_equal 0 [s acl_access_denied_cmd]
     }
 
     # If a user try to access an unauthorized key the metric increases
@@ -954,6 +958,8 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq [expr $current_invalid_key_accesses + 1]}
         assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
+        r config resetstat
+        assert_equal 0 [s acl_access_denied_key]
     }   
 
     # If a user try to access an unauthorized channel the metric increases
@@ -970,6 +976,8 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
         assert {[s acl_access_denied_channel] eq [expr $current_invalid_channel_accesses + 1]}
+        r config resetstat
+        assert_equal 0 [s acl_access_denied_channel]
     }
 }
 

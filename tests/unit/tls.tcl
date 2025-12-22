@@ -173,5 +173,33 @@ start_server {tags {"tls"}} {
 
             $s close
         }
+
+        foreach {type} {deluser off} {
+            test "TLS: Auto-authenticate using tls-auth-clients-user (CN) fails when the user $type" {
+                r acl log reset
+                r config resetstat
+                r config set tls-auth-clients-user CN
+
+                if {$type eq {deluser}} {
+                    r acl deluser Client-only
+                } elseif {$type eq {off}} {
+                    r acl setuser {Client-only} off >clientpass allcommands allkeys
+                }
+
+                # With feature on but the user is not on, client should not be auto-authenticated
+                set s [valkey_client]
+
+                # verify that new log entry is added
+                set entry [lindex [r ACL LOG] 0]
+                assert_equal [dict get $entry reason] {tls-cert}
+                assert_equal [dict get $entry username] {Client-only}
+                assert_equal 1 [s acl_access_denied_tls_cert]
+
+                # Verify that the authenticated user is still 'default'
+                assert_equal [$s ACL WHOAMI] {default}
+
+                $s close
+            }
+        }
     }
 }
