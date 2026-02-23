@@ -814,6 +814,29 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         close_replication_stream $repl
     } {} {needs:repl}
 
+    test "INCR NX creates key if missing" {
+    r del counter
+    assert_equal 1 [r incr counter NX]
+    assert_equal 1 [r get counter]
+    }
+
+    test "INCR NX does not modify existing key" {
+        r set counter 10
+        assert_equal {} [r incr counter NX]
+        assert_equal 10 [r get counter]
+    }
+
+    test "INCR XX modifies existing key" {
+        r set counter 5
+        assert_equal 6 [r incr counter XX]
+    }
+
+    test "INCR XX does not create missing key" {
+        r del counter
+        assert_equal {} [r incr counter XX]
+        assert_equal {} [r get counter]
+    }
+
 if {[string match {*jemalloc*} [s mem_allocator]]} {
     test {Memory usage of embedded string value} {
         # Check that we can fit 9 bytes of key + value into a 24 byte

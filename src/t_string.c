@@ -555,24 +555,49 @@ void msetnxCommand(client *c) {
     msetGenericCommand(c, 1);
 }
 
-void incrDecrCommand(client *c, long long incr) {
-    long long value, oldvalue;
+void incrDecrCommand(client *c, long long incr, int flags,
+                     robj *expire, int unit) {
+    long long value = 0, oldvalue = 0;
+    long long milliseconds = 0;
     robj *o, *new;
 
+    /* Parse expiration (EX / PX) */
+    if (expire &&
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK)
+    {
+        return;
+    }
+
     o = lookupKeyWrite(c->db, c->argv[1]);
-    if (checkType(c, o, OBJ_STRING)) return;
-    if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
+
+    /* NX / XX conditional checks */
+    if ((flags & ARGS_INCR_NX) && o != NULL) {
+        addReplyNull(c);
+        return;
+    }
+    if ((flags & ARGS_INCR_XX) && o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* Validate existing value */
+    if (o) {
+        if (checkType(c, o, OBJ_STRING)) return;
+        if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
+    }
 
     oldvalue = value;
     if ((incr < 0 && oldvalue < 0 && incr < (LLONG_MIN - oldvalue)) ||
-        (incr > 0 && oldvalue > 0 && incr > (LLONG_MAX - oldvalue))) {
+        (incr > 0 && oldvalue > 0 && incr > (LLONG_MAX - oldvalue)))
+    {
         addReplyError(c, "increment or decrement would overflow");
         return;
     }
     value += incr;
-
-    if (o && o->refcount == 1 && o->encoding == OBJ_ENCODING_INT &&
-        value >= LONG_MIN && value <= LONG_MAX) {
+    if (o && o->refcount == 1 &&
+        o->encoding == OBJ_ENCODING_INT &&
+        value >= LONG_MIN && value <= LONG_MAX)
+    {
         new = o;
         objectSetVal(o, (void *)((long)value));
     } else {
@@ -583,6 +608,13 @@ void incrDecrCommand(client *c, long long incr) {
             dbAdd(c->db, c->argv[1], &new);
         }
     }
+
+    /* Apply expiration (EX / PX) */
+    if (expire) {
+        setExpire(c, c->db, c->argv[1], milliseconds);
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+    }
+
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrby", c->argv[1], c->db->id);
     server.dirty++;
@@ -590,21 +622,65 @@ void incrDecrCommand(client *c, long long incr) {
 }
 
 void incrCommand(client *c) {
-    incrDecrCommand(c, 1);
+
+    if (c->argc != 2) {
+        addReplyError(c, "ERR wrong number of arguments");
+        return;
+    }
+
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, &flags, &unit, &expire, &comparison, COMMAND_INCR, c->argc) != C_OK) {
+        return;
+    }
+
+    incrDecrCommand(c, 1, flags, expire, unit);
 }
 
 void decrCommand(client *c) {
-    incrDecrCommand(c, -1);
+    
+    if (c->argc != 2) {
+        addReplyError(c, "ERR wrong number of arguments");
+        return;
+    }
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, &flags, &unit, &expire, &comparison, COMMAND_INCR, c->argc) != C_OK) {
+        return;
+    }
+    incrDecrCommand(c, -1, flags, expire, unit);
 }
 
 void incrbyCommand(client *c) {
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, &flags, &unit, &expire, &comparison, COMMAND_INCRBY, c->argc) != C_OK) {
+        return;
+    }
     long long incr;
 
     if (getLongLongFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK) return;
-    incrDecrCommand(c, incr);
+    incrDecrCommand(c, incr, flags, expire, unit);
 }
 
 void decrbyCommand(client *c) {
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, &flags, &unit, &expire, &comparison, COMMAND_INCRBY, c->argc) != C_OK) {
+        return;
+    }
     long long incr;
 
     if (getLongLongFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK) return;
@@ -613,7 +689,7 @@ void decrbyCommand(client *c) {
         addReplyError(c, "decrement would overflow");
         return;
     }
-    incrDecrCommand(c, -incr);
+    incrDecrCommand(c, -incr, flags, expire, unit);
 }
 
 void incrbyfloatCommand(client *c) {

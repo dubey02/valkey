@@ -1,10 +1,10 @@
 {
     "INCRBY": {
-        "summary": "Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist.",
+        "summary": "Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist, optionally setting expiration or applying NX/XX conditions.",
         "complexity": "O(1)",
         "group": "string",
         "since": "1.0.0",
-        "arity": 3,
+        "arity": -3,
         "function": "incrbyCommand",
         "command_flags": [
             "WRITE",
@@ -50,6 +50,37 @@
             {
                 "name": "increment",
                 "type": "integer"
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "ex",
+                        "type": "integer",
+                        "token": "EX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "px",
+                        "type": "integer",
+                        "token": "PX",
+                        "since": "X.Y.Z"
+                    }
+                ]
             }
         ]
     }

@@ -1,10 +1,10 @@
 {
     "DECR": {
-        "summary": "Decrements the integer value of a key by one. Uses 0 as initial value if the key doesn't exist.",
+        "summary": "Decrements the integer value of a key by one. Uses 0 as initial value if the key doesn't exist, optionally setting expiration or applying NX/XX conditions.",
         "complexity": "O(1)",
         "group": "string",
         "since": "1.0.0",
-        "arity": 2,
+        "arity": -2,
         "function": "decrCommand",
         "command_flags": [
             "WRITE",
@@ -46,6 +46,37 @@
                 "name": "key",
                 "type": "key",
                 "key_spec_index": 0
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "ex",
+                        "type": "integer",
+                        "token": "EX",
+                        "since": "X.Y.Z"
+                    },
+                    {
+                        "name": "px",
+                        "type": "integer",
+                        "token": "PX",
+                        "since": "X.Y.Z"
+                    }
+                ]
             }
         ]
     }
