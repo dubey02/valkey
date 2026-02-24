@@ -555,15 +555,13 @@ void msetnxCommand(client *c) {
     msetGenericCommand(c, 1);
 }
 
-void incrDecrCommand(client *c, long long incr, int flags,
-                     robj *expire, int unit) {
+void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int unit) {
     long long value = 0, oldvalue = 0;
     long long milliseconds = 0;
     robj *o, *new;
 
     if (expire &&
-        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK)
-    {
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK) {
         return;
     }
 
@@ -586,16 +584,14 @@ void incrDecrCommand(client *c, long long incr, int flags,
 
     oldvalue = value;
     if ((incr < 0 && oldvalue < 0 && incr < (LLONG_MIN - oldvalue)) ||
-        (incr > 0 && oldvalue > 0 && incr > (LLONG_MAX - oldvalue)))
-    {
+        (incr > 0 && oldvalue > 0 && incr > (LLONG_MAX - oldvalue))) {
         addReplyError(c, "increment or decrement would overflow");
         return;
     }
     value += incr;
     if (o && o->refcount == 1 &&
         o->encoding == OBJ_ENCODING_INT &&
-        value >= LONG_MIN && value <= LONG_MAX)
-    {
+        value >= LONG_MIN && value <= LONG_MAX) {
         new = o;
         objectSetVal(o, (void *)((long)value));
     } else {
@@ -690,8 +686,7 @@ void incrbyfloatCommand(client *c) {
     }
 
     if (expire &&
-        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK)
-    {
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK) {
         return;
     }
 
