@@ -561,7 +561,6 @@ void incrDecrCommand(client *c, long long incr, int flags,
     long long milliseconds = 0;
     robj *o, *new;
 
-    /* Parse expiration (EX / PX) */
     if (expire &&
         getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK)
     {
@@ -570,12 +569,11 @@ void incrDecrCommand(client *c, long long incr, int flags,
 
     o = lookupKeyWrite(c->db, c->argv[1]);
 
-    /* NX / XX conditional checks */
-    if ((flags & ARGS_INCR_NX) && o != NULL) {
+    if ((flags & ARGS_SET_NX) && o != NULL) {
         addReplyNull(c);
         return;
     }
-    if ((flags & ARGS_INCR_XX) && o == NULL) {
+    if ((flags & ARGS_SET_XX) && o == NULL) {
         addReplyNull(c);
         return;
     }
@@ -609,7 +607,6 @@ void incrDecrCommand(client *c, long long incr, int flags,
         }
     }
 
-    /* Apply expiration (EX / PX) */
     if (expire) {
         setExpire(c, c->db, c->argv[1], milliseconds);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
@@ -622,12 +619,6 @@ void incrDecrCommand(client *c, long long incr, int flags,
 }
 
 void incrCommand(client *c) {
-
-    if (c->argc != 2) {
-        addReplyError(c, "ERR wrong number of arguments");
-        return;
-    }
-
     robj *expire = NULL;
     robj *comparison = NULL;
     int unit = UNIT_SECONDS;
@@ -641,11 +632,6 @@ void incrCommand(client *c) {
 }
 
 void decrCommand(client *c) {
-    
-    if (c->argc != 2) {
-        addReplyError(c, "ERR wrong number of arguments");
-        return;
-    }
     robj *expire = NULL;
     robj *comparison = NULL;
     int unit = UNIT_SECONDS;
@@ -693,10 +679,36 @@ void decrbyCommand(client *c) {
 }
 
 void incrbyfloatCommand(client *c) {
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+    long long milliseconds = 0;
+
+    if (parseExtendedCommandArgumentsOrReply(c, &flags, &unit, &expire, &comparison, COMMAND_INCRBY, c->argc) != C_OK) {
+        return;
+    }
+
+    if (expire &&
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK)
+    {
+        return;
+    }
+
     long double incr, value;
     robj *o, *new;
 
     o = lookupKeyWrite(c->db, c->argv[1]);
+
+    if ((flags & ARGS_SET_NX) && o != NULL) {
+        addReplyNull(c);
+        return;
+    }
+    if ((flags & ARGS_SET_XX) && o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
     if (checkType(c, o, OBJ_STRING)) return;
     if (getLongDoubleFromObjectOrReply(c, o, &value, NULL) != C_OK ||
         getLongDoubleFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK)
@@ -712,6 +724,7 @@ void incrbyfloatCommand(client *c) {
         dbReplaceValue(c->db, c->argv[1], &new);
     else
         dbAdd(c->db, c->argv[1], &new);
+
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
@@ -723,6 +736,11 @@ void incrbyfloatCommand(client *c) {
     rewriteClientCommandArgument(c, 0, shared.set);
     rewriteClientCommandArgument(c, 2, new);
     rewriteClientCommandArgument(c, 3, shared.keepttl);
+
+    if (expire) {
+        setExpire(c, c->db, c->argv[1], milliseconds);
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+    }
 }
 
 void appendCommand(client *c) {

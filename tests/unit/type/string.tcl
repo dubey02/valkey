@@ -837,6 +837,73 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_equal {} [r get counter]
     }
 
+    test "INCR sets EX expiration" {
+        r del counter
+
+        assert_equal 1 [r incr counter EX 5]
+        assert_equal 1 [r get counter]
+        set ttl [r ttl counter]
+        if {$ttl <= 0 || $ttl > 5} {
+            fail "TTL is out of expected range: $ttl"
+        }
+    }
+
+    test "INCRBY NX does not modify existing key" {
+        r set counter 10
+        assert_equal {} [r incrby counter 1 NX]
+        assert_equal 10 [r get counter]
+    }
+
+    test "INCRBY XX modifies existing key" {
+        r set counter 5
+        assert_equal 6 [r incrby counter 1 XX]
+    }
+
+    test "INCRBY XX does not create missing key" {
+        r del counter
+        assert_equal {} [r incrby counter 1 XX]
+        assert_equal {} [r get counter]
+    }
+
+    test "INCRBY sets EX expiration" {
+        r del counter
+
+        assert_equal 1 [r incrby counter 1 EX 5]
+        assert_equal 1 [r get counter]
+        set ttl [r ttl counter]
+        if {$ttl <= 0 || $ttl > 5} {
+            fail "TTL is out of expected range: $ttl"
+        }
+    }
+
+    test "INCRBYFLOAT NX does not modify existing key" {
+        r set counter 10
+        assert_equal {} [r incrbyfloat counter 1.0 NX]
+        assert_equal 10 [r get counter]
+    }
+
+    test "INCRBYFLOAT XX modifies existing key" {
+        r set counter 5
+        assert_equal 6 [r incrbyfloat counter 1.0 XX]
+    }
+
+    test "INCRBYFLOAT XX does not create missing key" {
+        r del counter
+        assert_equal {} [r incrbyfloat counter 1.0 XX]
+        assert_equal {} [r get counter]
+    }
+
+    test "INCRBYFLOAT sets EX expiration" {
+        r del counter
+
+        assert_equal 1 [r incrbyfloat counter 1.0 EX 5]
+        assert_equal 1 [r get counter]
+        set ttl [r ttl counter]
+        if {$ttl <= 0 || $ttl > 5} {
+            fail "TTL is out of expected range: $ttl"
+        }
+    }
+
 if {[string match {*jemalloc*} [s mem_allocator]]} {
     test {Memory usage of embedded string value} {
         # Check that we can fit 9 bytes of key + value into a 24 byte

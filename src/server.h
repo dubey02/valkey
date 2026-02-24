@@ -234,7 +234,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define COMMAND_HGET 2
 #define COMMAND_HSET 3
 #define COMMAND_INCR 4
-#define COMMAND_INCRBY 4
+#define COMMAND_INCRBY 5
 
 /* Command flags. Please check the definition of struct serverCommand in this file
  * for more information about the meaning of every flag. */
@@ -770,11 +770,6 @@ typedef enum {
 #define OBJ_SET 2    /* Set object. */
 #define OBJ_ZSET 3   /* Sorted set object. */
 #define OBJ_HASH 4   /* Hash object. */
-
-
-/* Generic set command string object set flags */
-#define ARGS_INCR_NX (1 << 0)   /* Increment if key not exists. */
-#define ARGS_INCR_XX (1 << 1)   /* Increment if key exists. */
 
 /* The "module" object type is a special one that signals that the object
  * is one directly managed by a module. In this case the value points
