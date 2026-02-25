@@ -576,7 +576,6 @@ void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int uni
         return;
     }
 
-    /* Validate existing value */
     if (o) {
         if (checkType(c, o, OBJ_STRING)) return;
         if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
@@ -730,11 +729,12 @@ void incrbyfloatCommand(client *c) {
      * will not create differences in replicas or after an AOF restart. */
     rewriteClientCommandArgument(c, 0, shared.set);
     rewriteClientCommandArgument(c, 2, new);
-    rewriteClientCommandArgument(c, 3, shared.keepttl);
 
     if (expire) {
         setExpire(c, c->db, c->argv[1], milliseconds);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+    } else {
+        rewriteClientCommandArgument(c, 3, shared.keepttl);
     }
 }
 
