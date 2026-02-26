@@ -60,25 +60,25 @@
                         "name": "nx",
                         "type": "pure-token",
                         "token": "NX",
-                        "since": "X.Y.Z"
+                        "since": "10.0.0"
                     },
                     {
                         "name": "xx",
                         "type": "pure-token",
                         "token": "XX",
-                        "since": "X.Y.Z"
+                        "since": "10.0.0"
                     },
                     {
                         "name": "ex",
                         "type": "integer",
                         "token": "EX",
-                        "since": "X.Y.Z"
+                        "since": "10.0.0"
                     },
                     {
                         "name": "px",
                         "type": "integer",
                         "token": "PX",
-                        "since": "X.Y.Z"
+                        "since": "10.0.0"
                     }
                 ]
             }
