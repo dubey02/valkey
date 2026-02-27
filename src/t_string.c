@@ -579,6 +579,15 @@ void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int uni
     if (o) {
         if (checkType(c, o, OBJ_STRING)) return;
         if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
+
+        /* If the `milliseconds` have expired, then we don't need to set it into the
+         * database, and then wait for the active expire to delete it, it is wasteful.
+         * If the key already exists, delete it. */
+        if (expire && checkAlreadyExpired(milliseconds)) {
+            deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
+            addReplyNull(c);
+            return;
+        }
     }
 
     oldvalue = value;
@@ -605,6 +614,12 @@ void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int uni
     if (expire) {
         setExpire(c, c->db, c->argv[1], milliseconds);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+
+        robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
+        robj *value_obj = createStringObjectFromLongLong(value);
+        rewriteClientCommandVector(c, 5, shared.set, c->argv[1], value_obj, shared.pxat, milliseconds_obj);
+        decrRefCount(milliseconds_obj);
+        decrRefCount(value_obj);
     }
 
     signalModifiedKey(c, c->db, c->argv[1]);
@@ -689,7 +704,7 @@ void incrbyfloatCommand(client *c) {
         return;
     }
 
-    long double incr, value;
+    long double incr, value = 0.0;
     robj *o, *new;
 
     o = lookupKeyWrite(c->db, c->argv[1]);
@@ -699,6 +714,15 @@ void incrbyfloatCommand(client *c) {
         return;
     }
     if ((flags & ARGS_SET_XX) && o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* If the `milliseconds` have expired, then we don't need to set it into the
+     * database, and then wait for the active expire to delete it, it is wasteful.
+     * If the key already exists, delete it. */
+    if (expire && checkAlreadyExpired(milliseconds)) {
+        deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
         addReplyNull(c);
         return;
     }
@@ -733,6 +757,10 @@ void incrbyfloatCommand(client *c) {
     if (expire) {
         setExpire(c, c->db, c->argv[1], milliseconds);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+
+        robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
+        rewriteClientCommandVector(c, 5, shared.set, c->argv[1], new, shared.pxat, milliseconds_obj);
+        decrRefCount(milliseconds_obj);
     } else {
         rewriteClientCommandArgument(c, 3, shared.keepttl);
     }

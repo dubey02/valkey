@@ -78,6 +78,30 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
+        test {INCR replication, should not remove existing expiry} {
+            r set extestkeepttl 1 EX 100
+            r incr extestkeepttl
+            wait_for_ofs_sync $A $B
+            # Verify the value was incremented correctly on the replica
+            assert_equal [$A get extestkeepttl] 2
+            # Verify the TTL was replicated and not removed
+            assert_morethan [$A ttl extestkeepttl] 0
+            assert_morethan [$B ttl extestkeepttl] 0
+            assert_equal [$A debug digest] [$B debug digest]
+        }
+
+        test {INCR with already-expired expiry should delete existing key and return null} {
+            r set incrtestalreadyexpired 5
+            # Use PXAT with a timestamp guaranteed to be in the past
+            set past_ms [expr {[clock milliseconds] - 10000}]
+            assert_equal [r incr incrtestalreadyexpired PXAT $past_ms] {}
+            assert_equal [r exists incrtestalreadyexpired] 0
+            wait_for_ofs_sync $A $B
+            assert_equal [$A exists incrtestalreadyexpired] 0
+            assert_equal [$B exists incrtestalreadyexpired] 0
+            assert_equal [$A debug digest] [$B debug digest]
+        }
+
         test {INCR replication, should not remove expiry in seconds} {
             r incr extest EX 100
             wait_for_ofs_sync $A $B
@@ -199,6 +223,18 @@ start_server {tags {"repl external:skip"}} {
             r set test 1 EX 100
             r incrbyfloat test 0.1
             wait_for_ofs_sync $A $B
+            assert_equal [$A debug digest] [$B debug digest]
+        }
+
+        test {INCRBYFLOAT with already-expired expiry should delete existing key and return null} {
+            r set incrbyfloattestalreadyexpired 5
+            # Use PXAT with a timestamp guaranteed to be in the past
+            set past_ms [expr {[clock milliseconds] - 10000}]
+            assert_equal [r incrbyfloat incrbyfloattestalreadyexpired 1.1 PXAT $past_ms] {}
+            assert_equal [r exists incrbyfloattestalreadyexpired] 0
+            wait_for_ofs_sync $A $B
+            assert_equal [$A exists incrbyfloattestalreadyexpired] 0
+            assert_equal [$B exists incrbyfloattestalreadyexpired] 0
             assert_equal [$A debug digest] [$B debug digest]
         }
 
