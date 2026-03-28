@@ -503,22 +503,28 @@ void getrangeCommand(client *c) {
     }
 }
 
-#define MGET_PREFETCH_OFFSET 4
-
 /* Helper function to prefetch memory required for a key lookup.
  * This instructs the CPU's memory controller to asynchronously load
- * the string payload and dictionary hash buckets into the L1 cache,
+ * the dictionary hash buckets into the L1 cache,
  * effectively hiding memory latency when iterating over large datasets. */
-static inline void prefetchStringKey(client *c, robj *keyobj) {
-    if (keyobj->encoding == OBJ_ENCODING_RAW) {
-        valkey_prefetch(objectGetVal(keyobj));
-    }
+static inline void prefetchStringKey(serverDb *db, robj *keyobj) {
     hashtableIncrementalFindState state;
     sds key = objectGetVal(keyobj);
-    hashtable *ht = kvstoreGetHashtable(c->db->keys, getKVStoreIndexForKey(key));
+    hashtable *ht = kvstoreGetHashtable(db->keys, getKVStoreIndexForKey(key));
     if (ht) {
         hashtableIncrementalFindInit(&state, ht, key);
         hashtableIncrementalFindStep(&state);
+    }
+}
+
+
+/* Helper function to prime the prefetch pipeline for a range of keys.
+ * If there is only one key to process in the range, it skips prefetching. */
+static inline void prefetchKeyRange(serverDb *db, robj **argv, int start, int end, int stride, int offset) {
+    if ((end - start + stride - 1) / stride <= 1) return; /* No point to prefetch a single key */
+    int limit = start + offset;
+    for (int i = start; i < limit && i < end; i += stride) {
+        prefetchStringKey(db, argv[i]);
     }
 }
 
@@ -527,17 +533,16 @@ void mgetCommand(client *c) {
 
     addReplyArrayLen(c, c->argc - 1);
 
-    /* Prime the software pipeline by prefetching the first MGET_PREFETCH_OFFSET keys. */
-    for (j = 1; j <= MGET_PREFETCH_OFFSET && j < c->argc; j++) {
-        prefetchStringKey(c, c->argv[j]);
-    }
+    /* Prime the software pipeline */
+    int prefetch_offset = server.prefetch_batch_max_size;
+    prefetchKeyRange(c->db, c->argv, 1, c->argc, 1, prefetch_offset);
 
     /* Process arguments in a sliding window: while verifying/resolving key j,
      * asynchronously prefetch the key that is 'OFFSET' elements ahead. */
     for (j = 1; j < c->argc; j++) {
-        int pidx = j + MGET_PREFETCH_OFFSET;
+        int pidx = j + prefetch_offset;
         if (pidx < c->argc) {
-            prefetchStringKey(c, c->argv[pidx]);
+            prefetchStringKey(c->db, c->argv[pidx]);
         }
 
         robj *o = lookupKeyRead(c->db, c->argv[j]);
@@ -561,19 +566,19 @@ void msetGenericCommand(client *c, int nx) {
         return;
     }
 
+    int prefetch_offset = server.prefetch_batch_max_size * 2;
+
+    /* Prime the software pipeline just once */
+    prefetchKeyRange(c->db, c->argv, 1, c->argc, 2, prefetch_offset);
+
     /* Handle the NX flag. The MSETNX semantic is to return zero and don't
      * set anything if at least one key already exists. */
     if (nx) {
-        /* Prime the software pipeline for the existence check */
-        for (j = 1; j <= MGET_PREFETCH_OFFSET * 2 && j < c->argc; j += 2) {
-            prefetchStringKey(c, c->argv[j]);
-        }
-
         for (j = 1; j < c->argc; j += 2) {
             /* Sliding window prefetch for the next existence check */
-            int pidx = j + MGET_PREFETCH_OFFSET * 2;
+            int pidx = j + prefetch_offset;
             if (pidx < c->argc) {
-                prefetchStringKey(c, c->argv[pidx]);
+                prefetchStringKey(c->db, c->argv[pidx]);
             }
             if (lookupKeyWrite(c->db, c->argv[j]) != NULL) {
                 addReply(c, shared.czero);
@@ -584,16 +589,13 @@ void msetGenericCommand(client *c, int nx) {
 
     int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
 
-    /* Prime the software pipeline for the assignment loop */
-    for (j = 1; j <= MGET_PREFETCH_OFFSET * 2 && j < c->argc; j += 2) {
-        prefetchStringKey(c, c->argv[j]);
-    }
-
     for (j = 1; j < c->argc; j += 2) {
-        /* Sliding window prefetch for the assignment operations */
-        int pidx = j + MGET_PREFETCH_OFFSET * 2;
-        if (pidx < c->argc) {
-            prefetchStringKey(c, c->argv[pidx]);
+        /* Avoid duplicate sliding window prefetching if we already did it during the nx check. */
+        if (!nx) {
+            int pidx = j + prefetch_offset;
+            if (pidx < c->argc) {
+                prefetchStringKey(c->db, c->argv[pidx]);
+            }
         }
         robj *val = tryObjectEncoding(c->argv[j + 1]);
         setKey(c, c->db, c->argv[j], &val, setkey_flags);
@@ -659,19 +661,19 @@ void msetexCommand(client *c) {
         return;
     }
 
+    int prefetch_offset = server.prefetch_batch_max_size * 2;
+
+    /* Prime the prefetch pipeline just once */
+    prefetchKeyRange(c->db, c->argv, 2, args_start_idx, 2, prefetch_offset);
+
     /* Check NX/XX key-level conditions before setting the keys.
      * All key-value pairs are located within the range [2, args_start_idx). */
     if (flags & (ARGS_SET_NX | ARGS_SET_XX)) {
-        /* Prime the prefetch pipeline for existence checks */
-        for (int j = 2; j < 2 + MGET_PREFETCH_OFFSET * 2 && j < args_start_idx; j += 2) {
-            prefetchStringKey(c, c->argv[j]);
-        }
-
         for (int j = 2; j < args_start_idx; j += 2) {
             /* Prefetch next keys in the sliding window */
-            int pidx = j + MGET_PREFETCH_OFFSET * 2;
+            int pidx = j + prefetch_offset;
             if (pidx < args_start_idx) {
-                prefetchStringKey(c, c->argv[pidx]);
+                prefetchStringKey(c->db, c->argv[pidx]);
             }
             robj *o = lookupKeyWrite(c->db, c->argv[j]);
             if (((flags & ARGS_SET_NX) && o != NULL) ||
@@ -688,17 +690,13 @@ void msetexCommand(client *c) {
      * later instead of being deleted and then created again. */
     setkey_flags |= (flags & ARGS_KEEPTTL || expire) ? SETKEY_KEEPTTL : 0;
 
-    /* MSET all the keys. */
-    /* Prime the prefetch pipeline for the write operations */
-    for (int j = 2; j < 2 + MGET_PREFETCH_OFFSET * 2 && j < 2 + numkeys * 2; j += 2) {
-        prefetchStringKey(c, c->argv[j]);
-    }
-
     for (int j = 2; j < 2 + numkeys * 2; j += 2) {
-        /* Prefetch next keys to hide memory access latency */
-        int pidx = j + MGET_PREFETCH_OFFSET * 2;
-        if (pidx < 2 + numkeys * 2) {
-            prefetchStringKey(c, c->argv[pidx]);
+        /* Avoid duplicate sliding window prefetching if already done in NX/XX existence checks */
+        if (!(flags & (ARGS_SET_NX | ARGS_SET_XX))) {
+            int pidx = j + prefetch_offset;
+            if (pidx < 2 + numkeys * 2) {
+                prefetchStringKey(c->db, c->argv[pidx]);
+            }
         }
         robj *key = c->argv[j];
         robj *val = tryObjectEncoding(c->argv[j + 1]);
