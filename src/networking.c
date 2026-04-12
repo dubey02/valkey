@@ -131,6 +131,11 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
     sds str;   /* pointer to string to optimize memory access by I/O thread */
 } bulkStrRef;
 
+/* Thread-local pointer to the current handled_clients list being processed.
+ * Used by unlinkClient() to safely remove a client from the list if it's
+ * being freed during batch processing (e.g., via CLIENT KILL). */
+static __thread list *current_handled_clients = NULL;
+
 static void setProtocolError(const char *errstr, client *c);
 static void pauseClientsByClient(mstime_t end, int isPauseClientAll);
 int postponeClientRead(client *c);
@@ -1922,6 +1927,16 @@ void unlinkClient(client *c) {
             c->client_list_node = NULL;
         }
         removeClientFromPendingCommandsBatch(c);
+
+        /* If this client is in the current handled_clients list (e.g., being freed
+         * by CLIENT KILL during batch processing), remove it to prevent use-after-free
+         * in the post-processing pass. */
+        if (current_handled_clients) {
+            listNode *ln = listSearchKey(current_handled_clients, c);
+            if (ln) {
+                listDelNode(current_handled_clients, ln);
+            }
+        }
 
         /* Check if this is a replica waiting for diskless replication (rdb pipe),
          * in which case it needs to be cleaned from that list.
@@ -6365,6 +6380,7 @@ int processIOThreadsReadDone(void) {
      * residual buffered data synchronously after batch execution (important
      * for edge-triggered transports like RDMA). */
     list *handled_clients = listCreate();
+    current_handled_clients = handled_clients;
     listNode *ln;
 
     listNode *next = listFirst(server.clients_pending_io_read);
@@ -6454,6 +6470,7 @@ int processIOThreadsReadDone(void) {
         if (!c->conn) continue;
         connUpdateState(c->conn);
     }
+    current_handled_clients = NULL;
     listRelease(handled_clients);
 
     return processed;
