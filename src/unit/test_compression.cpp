@@ -182,6 +182,14 @@ TEST_F(CompressionTest, streamCompressorInitFree) {
     streamCompressorFree(&sc);
     ASSERT_EQ(sc.ctx, nullptr) << "ctx should be nullptr after free";
 
+    streamCompressor sc_zstd;
+    ASSERT_EQ(streamCompressorInit(&sc_zstd, ALGO_ZSTD, 3), 0) << "ZSTD init should succeed";
+    ASSERT_EQ(sc_zstd.algo, ALGO_ZSTD) << "algo should be ZSTD";
+    ASSERT_EQ(sc_zstd.stream_started, false) << "stream_started should be false";
+    ASSERT_NE(sc_zstd.ctx, nullptr) << "ctx should be non-nullptr";
+    streamCompressorFree(&sc_zstd);
+    ASSERT_EQ(sc_zstd.ctx, nullptr) << "ctx should be nullptr after free";
+
     /* ALGO_NONE should fail */
     streamCompressor sc3;
     ASSERT_EQ(streamCompressorInit(&sc3, ALGO_NONE, 0), -1) << "NONE init should fail";
@@ -195,6 +203,13 @@ TEST_F(CompressionTest, streamDecompressorInitFree) {
     ASSERT_NE(sd.ctx, nullptr) << "ctx should be non-nullptr";
     streamDecompressorFree(&sd);
     ASSERT_EQ(sd.ctx, nullptr) << "ctx should be nullptr after free";
+
+    streamDecompressor sd_zstd;
+    ASSERT_EQ(streamDecompressorInit(&sd_zstd, ALGO_ZSTD), 0) << "ZSTD decomp init should succeed";
+    ASSERT_EQ(sd_zstd.algo, ALGO_ZSTD) << "algo should be ZSTD";
+    ASSERT_NE(sd_zstd.ctx, nullptr) << "ctx should be non-nullptr";
+    streamDecompressorFree(&sd_zstd);
+    ASSERT_EQ(sd_zstd.ctx, nullptr) << "ctx should be nullptr after free";
 }
 
 /* --- Test: LZ4 compress → decompress round-trip --- */
@@ -231,6 +246,42 @@ TEST_F(CompressionTest, streamCompressorDecompressorRoundTrip) {
     ASSERT_EQ((size_t)decompressed_len, input_len) << "decompressed length should match input";
     ASSERT_EQ(memcmp(decompressed, input, input_len), 0) << "decompressed content should match input";
     ASSERT_EQ(input_consumed, (size_t)compressed_len) << "all compressed input should be consumed";
+
+    streamDecompressorFree(&sd);
+    zfree(compressed);
+}
+
+TEST_F(CompressionTest, zstdStreamCompressorDecompressorRoundTrip) {
+    const char *input = "Hello, Valkey Zstandard compression. This is a streaming test payload.";
+    size_t input_len = strlen(input);
+
+    streamCompressor sc;
+    ASSERT_EQ(streamCompressorInit(&sc, ALGO_ZSTD, 3), 0);
+
+    size_t bound = streamCompressorOutputBound(&sc, input_len);
+    ASSERT_GT(bound, 0u);
+
+    uint8_t *compressed = (uint8_t *)zmalloc(bound);
+    ASSERT_NE(compressed, nullptr);
+    ssize_t compressed_len = streamCompressorFeed(&sc, compressed, bound,
+                                                  (const uint8_t *)input, input_len,
+                                                  FLUSH_END);
+    ASSERT_GT(compressed_len, 0);
+    ASSERT_EQ(sc.stream_started, false);
+    streamCompressorFree(&sc);
+
+    streamDecompressor sd;
+    ASSERT_EQ(streamDecompressorInit(&sd, ALGO_ZSTD), 0);
+
+    uint8_t decompressed[256];
+    size_t input_consumed = 0;
+    ssize_t decompressed_len = streamDecompressorFeed(&sd, decompressed, sizeof(decompressed),
+                                                      compressed, (size_t)compressed_len,
+                                                      &input_consumed);
+    ASSERT_GT(decompressed_len, 0);
+    ASSERT_EQ((size_t)decompressed_len, input_len);
+    ASSERT_EQ(memcmp(decompressed, input, input_len), 0);
+    ASSERT_EQ(input_consumed, (size_t)compressed_len);
 
     streamDecompressorFree(&sd);
     zfree(compressed);
@@ -716,6 +767,14 @@ TEST_F(CompressionTest, streamWriterInitFree) {
     streamWriterFree(&t);
     dynamicBufFree(&db);
 
+    streamWriterConfig zstd_cfg = makeWriterConfig(ALGO_ZSTD, 3, STREAM_KIND_RDB);
+    streamWriter zstd_writer;
+    dynamicBufInit(&db);
+    ASSERT_EQ(streamWriterInit(&zstd_writer, &zstd_cfg, emitToDynamicBuf, &db), 0);
+    ASSERT_EQ(zstd_writer.errored, false) << "should not be errored";
+    streamWriterFree(&zstd_writer);
+    dynamicBufFree(&db);
+
     /* ALGO_NONE should fail */
     streamWriterConfig bad_cfg = makeWriterConfig(ALGO_NONE, 0, STREAM_KIND_RDB);
     streamWriter bad_writer;
@@ -789,6 +848,46 @@ TEST_F(CompressionTest, streamWriterRoundTrip) {
 
     streamDecompressorFree(&sd);
     streamWriterFree(&t);
+    dynamicBufFree(&db);
+}
+
+TEST_F(CompressionTest, zstdStreamWriterRoundTrip) {
+    DynamicBuf db;
+    dynamicBufInit(&db);
+
+    const char *test_data = "first zstd chunk second zstd chunk third zstd chunk";
+    size_t data_len = strlen(test_data);
+    streamWriterConfig cfg = makeWriterConfig(ALGO_ZSTD, 3, STREAM_KIND_RDB, true);
+    streamWriter writer;
+    ASSERT_EQ(streamWriterInit(&writer, &cfg, emitToDynamicBuf, &db), 0);
+    ASSERT_GE(streamWriterWrite(&writer, test_data, data_len), 0);
+    ASSERT_EQ(streamWriterFinish(&writer), 0);
+    streamWriterFree(&writer);
+
+    ASSERT_GE(sdslen((const char *)db.data), (size_t)VCS_ENVELOPE_SIZE);
+    ASSERT_EQ(db.data[VCS_OFFSET_ALGO], (uint8_t)ALGO_ZSTD);
+    ASSERT_EQ(db.data[VCS_OFFSET_FLAGS], (uint8_t)VCS_FLAG_CODEC_CHECKSUM);
+
+    MemReader mr = {};
+    mr.data = db.data;
+    mr.len = sdslen((const char *)db.data);
+    streamReaderConfig rcfg = makeReaderConfig(STREAM_KIND_RDB, false);
+    streamReader reader;
+    ASSERT_EQ(streamReaderInit(&reader, &rcfg, memReaderRead, &mr), 0);
+
+    streamReaderInfo info = {};
+    ASSERT_EQ(streamReaderGetInfo(&reader, &info), 0);
+    ASSERT_EQ(info.compressed, true);
+    ASSERT_EQ(info.algo, ALGO_ZSTD);
+    ASSERT_EQ(info.codec_checksum_enabled, true);
+
+    uint8_t out[128];
+    ssize_t nread = streamReaderRead(&reader, out, data_len);
+    ASSERT_EQ(nread, (ssize_t)data_len);
+    ASSERT_EQ(memcmp(out, test_data, data_len), 0);
+    ASSERT_EQ(streamReaderRead(&reader, out, 1), 0);
+
+    streamReaderFree(&reader);
     dynamicBufFree(&db);
 }
 

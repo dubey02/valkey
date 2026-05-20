@@ -258,6 +258,14 @@ endif
 # Include paths to dependencies
 FINAL_CFLAGS+= -I../deps/libvalkey/include -I../deps/linenoise -I../deps/hdr_histogram -I../deps/fpconv -I../deps/fast_float -I../deps/lz4
 
+ZSTD_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libzstd 2>/dev/null)
+ZSTD_LIBS ?= $(shell $(PKG_CONFIG) --libs libzstd 2>/dev/null)
+ifeq ($(strip $(ZSTD_LIBS)),)
+	ZSTD_LIBS=-lzstd
+endif
+FINAL_CFLAGS += $(ZSTD_CFLAGS)
+FINAL_LIBS += $(ZSTD_LIBS)
+
 # Lua scripting engine module
 ifeq ($(BUILD_LUA),no)
 	LUA_MODULE_NAME=
@@ -490,6 +498,7 @@ ENGINE_SERVER_OBJ = \
     commands.o \
     compression.o \
     compression_lz4.o \
+    compression_zstd.o \
     compression_stream.o \
     compression_rio.o \
     config.o \

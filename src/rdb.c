@@ -1564,7 +1564,12 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
     int error = 0;
     int saved_errno;
     char *err_op; /* For a detailed log */
-    compressionAlgo streaming_algo = server.rdb_compression == RDB_COMPRESSION_LZ4_STREAM ? ALGO_LZ4 : ALGO_NONE;
+    compressionAlgo streaming_algo = ALGO_NONE;
+    if (server.rdb_compression == RDB_COMPRESSION_LZ4_STREAM) {
+        streaming_algo = ALGO_LZ4;
+    } else if (server.rdb_compression == RDB_COMPRESSION_ZSTD_STREAM) {
+        streaming_algo = ALGO_ZSTD;
+    }
     bool use_streaming_compression = streaming_algo != ALGO_NONE;
     /* Replication full sync does not negotiate streaming compression yet. */
     if (rdbflags & RDBFLAGS_REPLICATION) use_streaming_compression = false;

@@ -44,7 +44,7 @@ add_dependencies(valkeylib-gtest release_header)
 target_compile_options(valkeylib-gtest PRIVATE -Og -g -fno-lto)
 target_compile_definitions(valkeylib-gtest PRIVATE "${COMPILE_DEFINITIONS}")
 target_include_directories(valkeylib-gtest PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/deps)
-target_link_libraries(valkeylib-gtest PRIVATE ffc)
+target_link_libraries(valkeylib-gtest PRIVATE ffc PkgConfig::ZSTD)
 
 # Generate wrapper files from wrappers.h
 set(GENERATED_WRAPPERS_DIR ${CMAKE_BINARY_DIR}/gtest_generated)
@@ -140,6 +140,7 @@ target_link_libraries(
     valkeylib-gtest
     fpconv
     lz4
+    PkgConfig::ZSTD
     lualib
     hdr_histogram
     valkey::valkey

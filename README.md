@@ -24,6 +24,11 @@ It is as simple as:
 
     % make
 
+Valkey links against the system Zstandard library for streaming RDB
+compression. Install the Zstandard development package before building (for
+example, libzstd-dev on Debian/Ubuntu, libzstd-devel on RHEL-compatible
+systems, or zstd on Homebrew).
+
 To build with TLS support, you'll need OpenSSL development libraries (e.g.
 libssl-dev on Debian/Ubuntu).
 

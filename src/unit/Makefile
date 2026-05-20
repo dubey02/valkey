@@ -4,6 +4,7 @@ SERVER_AR ?= $(AR)
 -include ../.make-settings
 OPT=-Og -g
 uname_S := $(shell sh -c 'uname -s 2>/dev/null || echo not')
+PKG_CONFIG ?= pkg-config
 
 # Add -m32 for 32bit builds
 ifeq ($(findstring -m32,$(CFLAGS)),-m32)
@@ -107,6 +108,13 @@ ifeq ($(strip $(GTEST_LIBS)),)
     $(error googletest not found. Install gtest or set GTEST_CFLAGS/GTEST_LIBS explicitly)
 endif
 
+ZSTD_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libzstd 2>/dev/null)
+ZSTD_LIBS ?= $(shell $(PKG_CONFIG) --libs libzstd 2>/dev/null)
+ifeq ($(strip $(ZSTD_LIBS)),)
+	ZSTD_LIBS=-lzstd
+endif
+TEST_CFLAGS += $(ZSTD_CFLAGS)
+
 # On Darwin (macOS), the linker does not support -Wl,--wrap,
 # so we manually define __wrap_* and __real_* for each function in wrappers.h.
 # by copying all object files into the wrapped/ folder and applying symbol redefinitions.
@@ -156,7 +164,8 @@ LD_LIBS := $(HIREDIS_LIB) \
 	$(GTEST_LIBS) \
 	$(HDR_HISTOGRAM_LIB) \
 	$(FPCONV_LIB) \
-	$(LZ4_LIB)
+	$(LZ4_LIB) \
+	$(ZSTD_LIBS)
 
 # Add libbacktrace support if enabled
 ifeq ($(USE_LIBBACKTRACE),yes)

@@ -57,6 +57,24 @@ start_server {overrides {save "" enable-debug-command local}} {
         assert_rdb_test_dataset r $prefix
     }
 
+    test {RDB save and load round-trip with ZSTD compression} {
+        set prefix "zstd-round-trip"
+        r config set rdbcompression zstd-stream
+        write_rdb_test_dataset r $prefix
+        assert_rdb_test_dataset r $prefix
+        set digest [debug_digest]
+
+        assert_equal "OK" [r save]
+        r config rewrite
+        assert_equal "VCS" [string range [read_dump_rdb_header_bytes r] 0 2]
+        restart_server 0 true false
+
+        assert_equal "zstd-stream" [lindex [r config get rdbcompression] 1]
+        set newdigest [debug_digest]
+        assert {$digest eq $newdigest}
+        assert_rdb_test_dataset r $prefix
+    }
+
     test {Empty LZ4-compressed RDB saves and loads correctly} {
         r config set rdbcompression lz4-stream
         r flushall
@@ -213,7 +231,7 @@ start_server {overrides {save "" enable-debug-command local}} {
     }
 
     test {Invalid compression config is rejected} {
-        assert_error "*argument(s) must be one of the following: no, yes, lz4-stream*" {
+        assert_error "*argument(s) must be one of the following: no, yes, lz4-stream, zstd-stream*" {
             r config set rdbcompression snappy
         }
     }

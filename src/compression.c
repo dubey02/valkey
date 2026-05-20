@@ -6,6 +6,7 @@
 
 #include "compression.h"
 #include "compression_lz4.h"
+#include "compression_zstd.h"
 #include "serverassert.h"
 #include <string.h>
 
@@ -39,10 +40,22 @@ static const compressionCodec compressionLz4Codec = {
     .decompress_feed = compressionLz4DecompressFeed,
 };
 
+static const compressionCodec compressionZstdCodec = {
+    .compressor_init = compressionZstdCompressorInit,
+    .compressor_free = compressionZstdCompressorFree,
+    .decompressor_init = compressionZstdDecompressorInit,
+    .decompressor_free = compressionZstdDecompressorFree,
+    .compress_output_bound = compressionZstdOutputBound,
+    .compress_feed = compressionZstdCompressFeed,
+    .decompress_feed = compressionZstdDecompressFeed,
+};
+
 static const compressionCodec *compressionCodecForAlgo(compressionAlgo algo) {
     switch (algo) {
     case ALGO_LZ4:
         return &compressionLz4Codec;
+    case ALGO_ZSTD:
+        return &compressionZstdCodec;
     default:
         return NULL;
     }
@@ -60,6 +73,8 @@ const char *compressionAlgoName(compressionAlgo algo) {
         return "lzf";
     case ALGO_LZ4:
         return "lz4";
+    case ALGO_ZSTD:
+        return "zstd";
     default:
         return "unknown";
     }

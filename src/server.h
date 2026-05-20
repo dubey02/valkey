@@ -600,7 +600,8 @@ typedef enum { RDB_VERSION_CHECK_STRICT = 0,
 
 typedef enum { RDB_COMPRESSION_NO = 0,
                RDB_COMPRESSION_YES,
-               RDB_COMPRESSION_LZ4_STREAM } rdb_compression_mode;
+               RDB_COMPRESSION_LZ4_STREAM,
+               RDB_COMPRESSION_ZSTD_STREAM } rdb_compression_mode;
 
 /* Structure representing a non-owning view of a buffer.
  * A stringRef struct does not manage the underlying memory, so its destruction
