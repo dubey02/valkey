@@ -1,6 +1,6 @@
 {
     "GET": {
-        "summary": "Get the hottest keys in the current detection window",
+        "summary": "Get the hottest keys ranked by decayed access rate",
         "complexity": "O(N) where N is the number of tracked keys in the summary",
         "group": "server",
         "since": "9.0.0",

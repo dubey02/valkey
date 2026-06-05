@@ -1,16 +1,31 @@
 #include "server.h"
+#include <math.h>
 
 /* ---------------------------------------------------------------------------
- * Misra-Gries hot key detection
+ * Misra-Gries hot key detection with lazy time-anchored exponential decay
  *
  * Uses a fixed-size array of k entries per slot. For small k (default 16),
  * linear scan is faster than dict hash+pointer-chase and the entire working
  * set fits in L1 cache (~1KB).
  *
- * Theoretical guarantee: after N observations, any key with true frequency
- * f > N/(k+1) is guaranteed to be in the summary (no false negatives for
- * true heavy hitters).
+ * Instead of resetting the summary on a fixed window boundary, counts decay
+ * exponentially toward zero over time. Decay is applied lazily (at most once
+ * per tick) on access and on query, anchored to the monotonic clock — so a
+ * stalled cron has no effect on accuracy. The decayed count of a key arriving
+ * at a steady sampled rate r converges to r/lambda, so the access rate is
+ * recovered as: qps = count * lambda * (100 / sampling_ratio).
+ *
+ * Theoretical guarantee: any key with a sustained share above 1/(k+1) of the
+ * decayed traffic stays resident (no false negatives for true heavy hitters).
  * --------------------------------------------------------------------------*/
+
+/* ln(2), used to convert a half-life into a decay rate lambda = ln2/half_life. */
+#define HOTKEY_LN2 0.6931471805599453
+/* Amortize the O(k) decay sweep: advance decay at most once per this interval. */
+#define HOTKEY_DECAY_TICK_US 100000 /* 100ms */
+/* Evict an entry once its decayed effective count falls below this floor
+ * (less than half a sampled hit) so faded keys release their slot. */
+#define HOTKEY_MIN_COUNT 0.5
 
 /* ===========================================================================
  * Command argument parsing helpers
@@ -57,13 +72,14 @@ hotkeyMGSummary *hotkeyMGSummaryNew(int max_keys) {
     hotkeyMGSummary *s = zcalloc(sizeof(hotkeyMGSummary));
     s->keys = zcalloc(max_keys * sizeof(sds));
     s->key_lens = zcalloc(max_keys * sizeof(uint32_t));
-    s->counters = zcalloc(max_keys * sizeof(uint64_t));
-    s->decrements = zcalloc(max_keys * sizeof(uint64_t));
+    s->counters = zcalloc(max_keys * sizeof(double));
+    s->decrements = zcalloc(max_keys * sizeof(double));
     s->dbs = zcalloc(max_keys * sizeof(int));
     s->slots = zcalloc(max_keys * sizeof(int));
     s->max_keys = max_keys;
     s->size = 0;
     s->total = 0;
+    s->last_decay_us = getMonotonicUs();
     return s;
 }
 
@@ -98,21 +114,59 @@ static void hotkeyMGSummaryReset(hotkeyMGSummary *s) {
     }
     s->size = 0;
     s->total = 0;
+    s->last_decay_us = getMonotonicUs();
+}
+
+/* Lazy, time-anchored exponential decay.
+ *
+ * Advances all entries to `now_us` by multiplying their (counter, decrement)
+ * pair by f = exp(-lambda * elapsed_seconds), at most once per tick so the
+ * O(k) sweep is amortized and immune to cron stalls. Because both fields are
+ * scaled equally, the effective Misra-Gries value (counter - decrement) is
+ * scaled by the same f, preserving the algorithm's increment/decrement-by-1
+ * semantics on the effective count. Entries whose effective count fades below
+ * HOTKEY_MIN_COUNT are evicted to free their slot. */
+static void hotkeyDecayToNow(hotkeyMGSummary *s, uint64_t now_us) {
+    uint64_t dt;
+    double f, lambda;
+    int i;
+
+    if (!s || server.hotkey_half_life_seconds <= 0) return;
+    if (now_us <= s->last_decay_us) return; /* monotonic guard */
+    dt = now_us - s->last_decay_us;
+    if (dt < HOTKEY_DECAY_TICK_US) return; /* amortize the sweep */
+
+    lambda = HOTKEY_LN2 / (double)server.hotkey_half_life_seconds;
+    f = exp(-lambda * ((double)dt / 1e6));
+    for (i = 0; i < s->size; i++) {
+        if (!s->keys[i]) continue;
+        s->counters[i] *= f;
+        s->decrements[i] *= f;
+        if (s->counters[i] - s->decrements[i] < HOTKEY_MIN_COUNT) {
+            sdsfree(s->keys[i]);
+            s->keys[i] = NULL;
+        }
+    }
+    s->last_decay_us = now_us;
 }
 
 /* Add a key observation to the Misra-Gries summary.
  *
- * Three cases:
- * 1. Key already tracked: increment its counter.
- * 2. Empty slot available: insert new entry.
- * 3. No empty slot: increment decrements for all, evict any where
- *    counters[i] - decrements[i] == 0. */
+ * The summary is first decayed to `now_us`, then the observation is applied:
+ * 1. Key already tracked: increment its counter by 1.
+ * 2. Empty slot available: insert new entry with counter 1.
+ * 3. No empty slot: increment decrements for all by 1, evict any whose
+ *    effective count (counter - decrement) drops to zero. */
 static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot) {
     const char *k;
     uint32_t klen;
     int i, empty_idx;
+    uint64_t now_us;
 
     if (!s || !key || !objectGetVal(key)) return;
+
+    now_us = getMonotonicUs();
+    hotkeyDecayToNow(s, now_us);
 
     s->total++;
     k = objectGetVal(key);
@@ -136,7 +190,7 @@ static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot
         /* Fast-reject: check cached length and db before memcmp. */
         if (s->key_lens[i] != klen || s->dbs[i] != dbid) continue;
         if (memcmp(s->keys[i], k, klen) == 0) {
-            s->counters[i]++;
+            s->counters[i] += 1.0;
             return;
         }
     }
@@ -145,8 +199,8 @@ static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot
     if (s->size < s->max_keys) {
         s->keys[s->size] = sdsnewlen(k, klen);
         s->key_lens[s->size] = klen;
-        s->counters[s->size] = 1;
-        s->decrements[s->size] = 0;
+        s->counters[s->size] = 1.0;
+        s->decrements[s->size] = 0.0;
         s->dbs[s->size] = dbid;
         s->slots[s->size] = slot;
         s->size++;
@@ -155,8 +209,8 @@ static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot
     if (empty_idx != -1) {
         s->keys[empty_idx] = sdsnewlen(k, klen);
         s->key_lens[empty_idx] = klen;
-        s->counters[empty_idx] = 1;
-        s->decrements[empty_idx] = 0;
+        s->counters[empty_idx] = 1.0;
+        s->decrements[empty_idx] = 0.0;
         s->dbs[empty_idx] = dbid;
         s->slots[empty_idx] = slot;
         return;
@@ -164,8 +218,8 @@ static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot
 
     /* Case 3: no empty slot — increment decrements, evict zeros. */
     for (i = 0; i < s->size; i++) {
-        s->decrements[i]++;
-        if (s->counters[i] - s->decrements[i] == 0) {
+        s->decrements[i] += 1.0;
+        if (s->counters[i] - s->decrements[i] <= 0.0) {
             sdsfree(s->keys[i]);
             s->keys[i] = NULL;
         }
@@ -238,11 +292,18 @@ static int hotkeyMGCollectedCmp(const void *a, const void *b) {
     return 0;
 }
 
-/* Extrapolate QPS from sampled count:
- * qps = count * (100 / sampling_ratio) / window_seconds */
-static uint64_t hotkeyEstimateQPS(uint64_t count) {
-    if (server.hotkey_sampling_ratio <= 0 || server.hotkey_window_seconds <= 0) return 0;
-    return (count * 100 / server.hotkey_sampling_ratio) / server.hotkey_window_seconds;
+/* Recover access rate from a decayed effective count:
+ *   qps = effective_count * lambda * (100 / sampling_ratio)
+ * where lambda = ln2 / half_life. A key arriving at a steady sampled rate r
+ * settles at effective_count = r/lambda, so this returns the true rate. */
+static uint64_t hotkeyEstimateQPS(double effective_count) {
+    double lambda, scale;
+
+    if (server.hotkey_sampling_ratio <= 0 || server.hotkey_half_life_seconds <= 0) return 0;
+    if (effective_count <= 0.0) return 0;
+    lambda = HOTKEY_LN2 / (double)server.hotkey_half_life_seconds;
+    scale = 100.0 / (double)server.hotkey_sampling_ratio;
+    return (uint64_t)(effective_count * lambda * scale + 0.5);
 }
 
 static int hotkeyCountActive(hotkeyMGSummary *s) {
@@ -260,7 +321,7 @@ static int hotkeyCollectEntries(hotkeyMGSummary *s, hotkeyMGCollected *arr, int 
     for (i = 0; i < s->size; i++) {
         if (!s->keys[i]) continue;
         arr[n].key = s->keys[i];
-        arr[n].qps = hotkeyEstimateQPS(s->counters[i]);
+        arr[n].qps = hotkeyEstimateQPS(s->counters[i] - s->decrements[i]);
         arr[n].slot = s->slots[i];
         arr[n].is_read = is_read;
         arr[n].dbid = s->dbs[i];
@@ -285,6 +346,13 @@ void hotkeysGetCommand(client *c) {
         return;
     }
     if (parseHotkeyFilterArgs(c, 2, &filter_type) == C_ERR) return;
+
+    /* Advance decay so the reported counts reflect the current instant. */
+    {
+        uint64_t now_us = getMonotonicUs();
+        hotkeyDecayToNow(m->read_summary, now_us);
+        hotkeyDecayToNow(m->write_summary, now_us);
+    }
 
     count = 0;
     if (filter_type == HOTKEY_FILTER_ALL || filter_type == HOTKEY_FILTER_READ)

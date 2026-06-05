@@ -1717,17 +1717,21 @@ typedef struct {
  *----------------------------------------------------------------------------*/
 
 
-/* Misra-Gries summary: parallel arrays of at most max_keys entries */
+/* Misra-Gries summary: parallel arrays of at most max_keys entries.
+ * Counts are decayed exponentially over time (time-anchored lazy decay)
+ * instead of being reset on a fixed window boundary, so they reflect a
+ * recency-weighted access rate. */
 typedef struct {
     sds *keys;            /* Key names (NULL = empty slot) */
     uint32_t *key_lens;   /* Cached key lengths for fast-reject */
-    uint64_t *counters;   /* Access count for key at position [i] */
-    uint64_t *decrements; /* Decrement count for key at position [i] */
+    double *counters;     /* Decayed access count for key at position [i] */
+    double *decrements;   /* Decayed decrement (erosion) for key at position [i] */
     int *dbs;             /* Database id for key at position [i] */
     int *slots;           /* Hash slot for key at position [i] */
     int max_keys;         /* Capacity (k) */
     int size;             /* Current number of active entries */
-    uint64_t total;       /* Total observations in current window */
+    uint64_t total;       /* Total observations (cumulative) */
+    uint64_t last_decay_us; /* Monotonic timestamp of last decay sweep */
 } hotkeyMGSummary;
 
 /* Hotkey manager: single global read + write summaries */
@@ -2408,7 +2412,7 @@ struct valkeyServer {
     int hotkey_enabled;                              /* Globally control the enabling / disabling of the hot key detection function. */
     int hotkey_sampling_ratio;                       /* The ratio of hotkey sampling (1-100%). */
     int hotkey_max_keys;                             /* Max tracked keys per slot (k). */
-    int hotkey_window_seconds;                       /* Detection window length in seconds. */
+    int hotkey_half_life_seconds;                    /* Exponential decay half-life in seconds. */
     unsigned long long hotkey_runtime_total_sampled; /* Total number of sampled keys */
     hotkeyManager *hotkey_manager;
 };
