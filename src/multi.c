@@ -248,11 +248,9 @@ void execCommand(client *c) {
         c->cmd = c->realcmd = c->mstate->commands[j].cmd;
 
         /* ACL permissions are also checked at the time of execution in case
-         * they were changed after the commands were queued. The client
-         * replaying the AOF is exempt because its commands were permitted when
-         * they were first executed. */
+         * they were changed after the commands were queued. */
         int acl_errpos;
-        int acl_retval = c->id == CLIENT_ID_AOF ? ACL_OK : ACLCheckAllPerm(c, &acl_errpos);
+        int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
         if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
