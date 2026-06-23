@@ -11806,6 +11806,49 @@ struct COMMAND_ARG SUBSTR_Args[] = {
 #define MULTI_Keyspecs NULL
 #endif
 
+/********** MULTIIF ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIIF history */
+#define MULTIIF_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIIF tips */
+#define MULTIIF_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIIF key specs */
+keySpec MULTIIF_Keyspecs[1] = {
+{NULL,CMD_KEY_RO|CMD_KEY_ACCESS,KSPEC_BS_UNKNOWN,{{0}},KSPEC_FK_UNKNOWN,{{0}}}
+};
+#endif
+
+/* MULTIIF condition predicate eq argument table */
+struct COMMAND_ARG MULTIIF_condition_predicate_eq_Subargs[] = {
+{MAKE_ARG("operator",ARG_TYPE_PURE_TOKEN,-1,"EQ",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("value",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MULTIIF condition predicate argument table */
+struct COMMAND_ARG MULTIIF_condition_predicate_Subargs[] = {
+{MAKE_ARG("eq",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=MULTIIF_condition_predicate_eq_Subargs},
+{MAKE_ARG("exists",ARG_TYPE_PURE_TOKEN,-1,"EXISTS",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("notexists",ARG_TYPE_PURE_TOKEN,-1,"NOTEXISTS",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MULTIIF condition argument table */
+struct COMMAND_ARG MULTIIF_condition_Subargs[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("predicate",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_NONE,3,NULL),.subargs=MULTIIF_condition_predicate_Subargs},
+};
+
+/* MULTIIF argument table */
+struct COMMAND_ARG MULTIIF_Args[] = {
+{MAKE_ARG("condition",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_MULTIPLE,2,NULL),.subargs=MULTIIF_condition_Subargs},
+};
+
 /********** UNWATCH ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -12122,6 +12165,7 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("discard","Discards a transaction.","O(N), when N is the number of queued commands","2.0.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,DISCARD_History,0,DISCARD_Tips,0,discardCommand,1,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_FAST|CMD_ALLOW_BUSY,ACL_CATEGORY_FAST|ACL_CATEGORY_TRANSACTION,NULL,DISCARD_Keyspecs,0,NULL,0)},
 {MAKE_CMD("exec","Executes all commands in a transaction.","Depends on commands in the transaction","1.2.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,EXEC_History,0,EXEC_Tips,0,execCommand,1,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_SKIP_COMMANDLOG,ACL_CATEGORY_SLOW|ACL_CATEGORY_TRANSACTION,NULL,EXEC_Keyspecs,0,NULL,0)},
 {MAKE_CMD("multi","Starts a transaction.","O(1)","1.2.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,MULTI_History,0,MULTI_Tips,0,multiCommand,1,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_FAST|CMD_NO_MULTI|CMD_ALLOW_BUSY,ACL_CATEGORY_FAST|ACL_CATEGORY_TRANSACTION,NULL,MULTI_Keyspecs,0,NULL,0)},
+{MAKE_CMD("multiif","Starts a transaction that executes only if specified key/value conditions still match at EXEC time.","O(N) where N is the number of conditions.","9.1.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,MULTIIF_History,0,MULTIIF_Tips,0,multiIfCommand,-3,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_FAST|CMD_NO_MULTI|CMD_ALLOW_BUSY,ACL_CATEGORY_FAST|ACL_CATEGORY_TRANSACTION,NULL,MULTIIF_Keyspecs,1,multiIfGetKeys,1),.args=MULTIIF_Args},
 {MAKE_CMD("unwatch","Forgets about watched keys of a transaction.","O(1)","2.2.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,UNWATCH_History,0,UNWATCH_Tips,0,unwatchCommand,1,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_FAST|CMD_ALLOW_BUSY,ACL_CATEGORY_FAST|ACL_CATEGORY_TRANSACTION,NULL,UNWATCH_Keyspecs,0,NULL,0)},
 {MAKE_CMD("watch","Monitors changes to keys to determine the execution of a transaction.","O(1) for every key.","2.2.0",CMD_DOC_NONE,NULL,NULL,"transactions",COMMAND_GROUP_TRANSACTIONS,WATCH_History,0,WATCH_Tips,0,watchCommand,-2,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_FAST|CMD_NO_MULTI|CMD_ALLOW_BUSY,ACL_CATEGORY_FAST|ACL_CATEGORY_TRANSACTION,NULL,WATCH_Keyspecs,1,NULL,1),.args=WATCH_Args},
 {0}

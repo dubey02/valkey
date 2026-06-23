@@ -52,6 +52,73 @@ start_server {tags {"multi"}} {
         assert_error "EXECABORT*" {r exec}
     }
 
+    test {MULTIIF condition can commit a transaction} {
+        r set foo initial
+        r multiif foo eq initial
+        r set foo updated
+        assert_equal {OK} [r exec]
+        r get foo
+    } {updated}
+
+    test {MULTIIF aborts EXEC on mismatch} {
+        r set foo initial
+        r multiif foo eq wrong
+        r set foo updated
+        set res [r exec]
+        list $res [r get foo]
+    } {{} initial}
+
+    test {MULTIIF aborts EXEC when the condition key is missing} {
+        r del foo
+        r multiif foo eq initial
+        r set foo updated
+        set res [r exec]
+        list $res [r exists foo]
+    } {{} 0}
+
+    test {MULTIIF NOTEXISTS can commit a transaction} {
+        r del foo
+        r multiif foo notexists
+        r set foo created
+        assert_equal {OK} [r exec]
+        r get foo
+    } {created}
+
+    test {MULTIIF EXISTS can commit a transaction} {
+        r set foo present
+        r multiif foo exists
+        r set foo updated
+        assert_equal {OK} [r exec]
+        r get foo
+    } {updated}
+
+    test {MULTIIF EXISTS aborts when the key is missing} {
+        r del foo
+        r multiif foo exists
+        r set foo updated
+        set res [r exec]
+        list $res [r exists foo]
+    } {{} 0}
+
+    test {MULTIIF supports multiple conditions} {
+        r set foo{t} a
+        r set bar{t} b
+        r multiif foo{t} eq a bar{t} exists baz{t} notexists
+        r set foo{t} c
+        r set bar{t} d
+        r set baz{t} created
+        assert_equal {OK OK OK} [r exec]
+        list [r get foo{t}] [r get bar{t}] [r get baz{t}]
+    } {c d created}
+
+    test {If MULTIIF aborts, the client MULTI state is cleared} {
+        r set foo initial
+        r multiif foo eq wrong
+        r set foo updated
+        assert_equal {} [r exec]
+        r ping
+    } {PONG}
+
     test {EXEC fails if there are errors while queueing commands #1} {
         r del foo1{t} foo2{t}
         r multi

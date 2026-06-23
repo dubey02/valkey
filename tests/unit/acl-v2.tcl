@@ -116,6 +116,26 @@ start_server {tags {"acl external:skip"}} {
         assert_match "*NOPERM*key*" $err
     }
 
+    test {MULTIIF respects read key permissions} {
+        r ACL SETUSER multiif-key-permission on nopass %R~read* %W~write* +@all
+        $r2 auth multiif-key-permission password
+        r set readstr bar
+        assert_equal "OK" [$r2 multiif readstr exists]
+        assert_equal "OK" [$r2 discard]
+        catch {$r2 multiif notread exists} err
+        assert_match "*NOPERM*key*" $err
+    }
+
+    test {MULTIIF conditions are rechecked against ACLs at EXEC time} {
+        r ACL SETUSER multiif-acl-change on nopass %R~read* %W~write* +@all
+        $r2 auth multiif-acl-change password
+        r set readstr bar
+        assert_equal "OK" [$r2 multiif readstr exists]
+        r ACL SETUSER multiif-acl-change on nopass resetkeys %R~other* %W~write* +@all
+        catch {$r2 exec} err
+        assert_match "*EXECABORT*NOPERM*" $err
+    }
+
     test {Validate read and write permissions format} {
         # Regression tests for CVE-2024-51741
         assert_error "ERR Error in ACL SETUSER modifier '%~': Syntax error" {r ACL SETUSER invalid %~}

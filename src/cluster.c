@@ -1067,13 +1067,22 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
      * when writing a module that implements a completely different
      * distributed system. */
 
-    /* Determine transaction slot and return early on cross-slot. */
+    /* Determine transaction slot, including MULTIIF conditions, and return early on cross-slot. */
     if (c->cmd->proc == execCommand && c->flag.multi) {
         int slot = -1;
         for (i = 0; i < c->mstate->count; i++) {
             if (slot == -1) {
                 slot = c->mstate->commands[i].slot;
             } else if (c->mstate->commands[i].slot != -1 && c->mstate->commands[i].slot != slot) {
+                if (error_code) *error_code = CLUSTER_REDIR_CROSS_SLOT;
+                return NULL;
+            }
+        }
+        for (i = 0; i < c->mstate->condition_count; i++) {
+            int condition_slot = getKeySlot(objectGetVal(c->mstate->conditions[i].key));
+            if (slot == -1) {
+                slot = condition_slot;
+            } else if (condition_slot != slot) {
                 if (error_code) *error_code = CLUSTER_REDIR_CROSS_SLOT;
                 return NULL;
             }
@@ -1141,6 +1150,8 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
         ms = &_ms;
         _ms.commands = &mc;
         _ms.count = 1;
+        _ms.conditions = NULL;
+        _ms.condition_count = 0;
         mc.argv = c->argv;
         mc.argc = c->argc;
         mc.cmd = c->cmd;
@@ -1227,6 +1238,27 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
             }
         }
         getKeysFreeResult(&result);
+    }
+
+    for (i = 0; i < ms->condition_count; i++) {
+        multiCondition *cond = ms->conditions + i;
+        robj *thiskey = cond->key;
+        serverDb *condDb = server.db[cond->dbid];
+
+        if (firstkey == NULL) {
+            firstkey = thiskey;
+        } else if (importing_slot && !multiple_keys && !equalStringObjects(firstkey, thiskey)) {
+            multiple_keys = 1;
+        }
+
+        int flags = LOOKUP_NOTOUCH | LOOKUP_NOSTATS | LOOKUP_NONOTIFY | LOOKUP_NOEXPIRE;
+        if (!pubsubshard_included &&
+            (!c->flag.multi || (c->flag.multi && c->cmd->proc == execCommand))) {
+            if (lookupKeyReadWithFlags(condDb, thiskey, flags) == NULL)
+                missing_keys++;
+            else
+                existing_keys++;
+        }
     }
 
 after_checking_each_key:

@@ -201,6 +201,39 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         set ridx [expr {[s 0 role] eq {slave} ? 0 : -1}]
     }
 
+    test {EXEC with keyless commands and MULTIIF conditions is redirected by the condition slot after failover} {
+        set pidx [expr {[s 0 role] eq {master} ? 0 : -1}]
+        set replica_srv [expr {$pidx == 0 ? 1 : 0}]
+
+        R $pidx SET cond{t} ok
+
+        set rd [valkey_deferring_client $pidx]
+        $rd CLIENT CAPA redirect
+        assert_equal OK [$rd read]
+
+        $rd MULTIIF cond{t} EQ ok
+        assert_equal OK [$rd read]
+        $rd DBSIZE
+        assert_equal QUEUED [$rd read]
+
+        R $replica_srv CLUSTER FAILOVER
+        wait_for_condition 1000 50 {
+            [s $pidx role] eq {slave}
+        } else {
+            fail "Failover did not happen"
+        }
+
+        $rd EXEC
+        assert_error "MOVED *" {$rd read}
+
+        $rd PING
+        assert_equal PONG [$rd read]
+
+        $rd close
+
+        set ridx [expr {[s 0 role] eq {slave} ? 0 : -1}]
+    }
+
     test {redirect capa handles both keyed and keyless redirects} {
         set rd [valkey_deferring_client $ridx]
         $rd CLIENT CAPA redirect
