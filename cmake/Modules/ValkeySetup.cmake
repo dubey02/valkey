@@ -284,8 +284,42 @@ include_directories("${CMAKE_SOURCE_DIR}/deps/hdr_histogram")
 include_directories("${CMAKE_SOURCE_DIR}/deps/fpconv")
 include_directories("${CMAKE_SOURCE_DIR}/deps/lz4")
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+if (NOT DEFINED BUILD_ZSTD OR "${BUILD_ZSTD}" STREQUAL "")
+    set(BUILD_ZSTD "auto")
+endif ()
+
+string(TOLOWER "${BUILD_ZSTD}" BUILD_ZSTD_LOWER)
+set(BUILD_WITH_ZSTD 0)
+if ("${BUILD_ZSTD_LOWER}" STREQUAL "auto")
+    find_package(PkgConfig QUIET)
+    if (PkgConfig_FOUND)
+        pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
+    endif ()
+    if (ZSTD_FOUND)
+        set(BUILD_WITH_ZSTD 1)
+    endif ()
+elseif (
+    "${BUILD_ZSTD_LOWER}" STREQUAL "yes"
+    OR "${BUILD_ZSTD_LOWER}" STREQUAL "1"
+    OR "${BUILD_ZSTD_LOWER}" STREQUAL "on")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+    set(BUILD_WITH_ZSTD 1)
+elseif (
+    "${BUILD_ZSTD_LOWER}" STREQUAL "no"
+    OR "${BUILD_ZSTD_LOWER}" STREQUAL "0"
+    OR "${BUILD_ZSTD_LOWER}" STREQUAL "off")
+    set(BUILD_WITH_ZSTD 0)
+else ()
+    message(FATAL_ERROR "BUILD_ZSTD can be one of: [auto | yes | no], but '${BUILD_ZSTD}' was provided")
+endif ()
+
+if (BUILD_WITH_ZSTD)
+    message(STATUS "Zstandard support is enabled")
+    add_valkey_server_compiler_options("-DHAVE_ZSTD")
+else ()
+    message(STATUS "Zstandard support is disabled")
+endif ()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
 
@@ -365,6 +399,7 @@ unset(USE_TLS CACHE)
 unset(USE_RDMA CACHE)
 unset(BUILD_TLS CACHE)
 unset(BUILD_RDMA CACHE)
+unset(BUILD_ZSTD CACHE)
 unset(BUILD_MALLOC CACHE)
 unset(USE_JEMALLOC CACHE)
 unset(BUILD_TLS_MODULE CACHE)

@@ -16,6 +16,13 @@ proc read_dump_rdb_header_bytes {client} {
     return [read_binary_file_prefix [dump_rdb_path $client] 8]
 }
 
+proc rdbcompression_supported {client mode} {
+    set old [lindex [$client config get rdbcompression] 1]
+    set supported [expr {[catch {$client config set rdbcompression $mode}] == 0}]
+    catch {$client config set rdbcompression $old}
+    return $supported
+}
+
 proc write_rdb_test_dataset {client prefix} {
     $client flushall
     for {set i 0} {$i < 12} {incr i} {
@@ -39,7 +46,11 @@ proc assert_rdb_test_dataset {client prefix} {
     assert_equal 2 [$client xlen "${prefix}:stream"]
 }
 
+set ::rdbcompression_zstd_supported 0
+
 start_server {overrides {save "" enable-debug-command local}} {
+    set ::rdbcompression_zstd_supported [rdbcompression_supported r zstd-stream]
+
     test {RDB save and load round-trip with LZ4 compression} {
         set prefix "lz4-round-trip"
         r config set rdbcompression lz4-stream
@@ -58,6 +69,10 @@ start_server {overrides {save "" enable-debug-command local}} {
     }
 
     test {RDB save and load round-trip with ZSTD compression} {
+        if {![rdbcompression_supported r zstd-stream]} {
+            skip "zstd-stream is not supported by this build"
+        }
+
         set prefix "zstd-round-trip"
         r config set rdbcompression zstd-stream
         write_rdb_test_dataset r $prefix
@@ -231,8 +246,21 @@ start_server {overrides {save "" enable-debug-command local}} {
     }
 
     test {Invalid compression config is rejected} {
-        assert_error "*argument(s) must be one of the following: no, yes, lz4-stream, zstd-stream*" {
+        set expected "no, yes, lz4-stream"
+        if {[rdbcompression_supported r zstd-stream]} {
+            append expected ", zstd-stream"
+        }
+        assert_error "*argument(s) must be one of the following: $expected*" {
             r config set rdbcompression snappy
+        }
+    }
+
+    test {ZSTD compression config is rejected when unsupported} {
+        if {$::rdbcompression_zstd_supported} {
+            skip "zstd-stream is supported by this build"
+        }
+        assert_error "*argument(s) must be one of the following: no, yes, lz4-stream*" {
+            r config set rdbcompression zstd-stream
         }
     }
 
@@ -385,6 +413,14 @@ start_server {overrides {save "" enable-debug-command local}} {
 start_server {config "minimal.conf" args {"--rdbcompression lz4-stream"}} {
     test {Startup accepts valid LZ4 compression config} {
         assert_equal "lz4-stream" [lindex [r config get rdbcompression] 1]
+    }
+}
+
+if {$::rdbcompression_zstd_supported} {
+    start_server {config "minimal.conf" args {"--rdbcompression zstd-stream"}} {
+        test {Startup accepts valid ZSTD compression config} {
+            assert_equal "zstd-stream" [lindex [r config get rdbcompression] 1]
+        }
     }
 }
 

@@ -179,7 +179,9 @@ configEnum rdb_version_check_enum[] = {{"strict", RDB_VERSION_CHECK_STRICT},
 configEnum rdb_compression_enum[] = {{"no", RDB_COMPRESSION_NO},
                                      {"yes", RDB_COMPRESSION_YES},
                                      {"lz4-stream", RDB_COMPRESSION_LZ4_STREAM},
+#ifdef HAVE_ZSTD
                                      {"zstd-stream", RDB_COMPRESSION_ZSTD_STREAM},
+#endif
                                      {NULL, 0}};
 
 /* Output buffer limits presets. */

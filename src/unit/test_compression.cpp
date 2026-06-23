@@ -182,6 +182,7 @@ TEST_F(CompressionTest, streamCompressorInitFree) {
     streamCompressorFree(&sc);
     ASSERT_EQ(sc.ctx, nullptr) << "ctx should be nullptr after free";
 
+#ifdef HAVE_ZSTD
     streamCompressor sc_zstd;
     ASSERT_EQ(streamCompressorInit(&sc_zstd, ALGO_ZSTD, 3), 0) << "ZSTD init should succeed";
     ASSERT_EQ(sc_zstd.algo, ALGO_ZSTD) << "algo should be ZSTD";
@@ -189,6 +190,10 @@ TEST_F(CompressionTest, streamCompressorInitFree) {
     ASSERT_NE(sc_zstd.ctx, nullptr) << "ctx should be non-nullptr";
     streamCompressorFree(&sc_zstd);
     ASSERT_EQ(sc_zstd.ctx, nullptr) << "ctx should be nullptr after free";
+#else
+    streamCompressor sc_zstd;
+    ASSERT_EQ(streamCompressorInit(&sc_zstd, ALGO_ZSTD, 3), -1) << "ZSTD init should fail when unsupported";
+#endif
 
     /* ALGO_NONE should fail */
     streamCompressor sc3;
@@ -204,12 +209,17 @@ TEST_F(CompressionTest, streamDecompressorInitFree) {
     streamDecompressorFree(&sd);
     ASSERT_EQ(sd.ctx, nullptr) << "ctx should be nullptr after free";
 
+#ifdef HAVE_ZSTD
     streamDecompressor sd_zstd;
     ASSERT_EQ(streamDecompressorInit(&sd_zstd, ALGO_ZSTD), 0) << "ZSTD decomp init should succeed";
     ASSERT_EQ(sd_zstd.algo, ALGO_ZSTD) << "algo should be ZSTD";
     ASSERT_NE(sd_zstd.ctx, nullptr) << "ctx should be non-nullptr";
     streamDecompressorFree(&sd_zstd);
     ASSERT_EQ(sd_zstd.ctx, nullptr) << "ctx should be nullptr after free";
+#else
+    streamDecompressor sd_zstd;
+    ASSERT_EQ(streamDecompressorInit(&sd_zstd, ALGO_ZSTD), -1) << "ZSTD decomp init should fail when unsupported";
+#endif
 }
 
 /* --- Test: LZ4 compress → decompress round-trip --- */
@@ -252,6 +262,9 @@ TEST_F(CompressionTest, streamCompressorDecompressorRoundTrip) {
 }
 
 TEST_F(CompressionTest, zstdStreamCompressorDecompressorRoundTrip) {
+#ifndef HAVE_ZSTD
+    GTEST_SKIP() << "ZSTD support is not compiled in";
+#else
     const char *input = "Hello, Valkey Zstandard compression. This is a streaming test payload.";
     size_t input_len = strlen(input);
 
@@ -285,6 +298,7 @@ TEST_F(CompressionTest, zstdStreamCompressorDecompressorRoundTrip) {
 
     streamDecompressorFree(&sd);
     zfree(compressed);
+#endif
 }
 
 /* --- Test: streamCompressorOutputBound returns sane values --- */
@@ -767,6 +781,7 @@ TEST_F(CompressionTest, streamWriterInitFree) {
     streamWriterFree(&t);
     dynamicBufFree(&db);
 
+#ifdef HAVE_ZSTD
     streamWriterConfig zstd_cfg = makeWriterConfig(ALGO_ZSTD, 3, STREAM_KIND_RDB);
     streamWriter zstd_writer;
     dynamicBufInit(&db);
@@ -774,6 +789,11 @@ TEST_F(CompressionTest, streamWriterInitFree) {
     ASSERT_EQ(zstd_writer.errored, false) << "should not be errored";
     streamWriterFree(&zstd_writer);
     dynamicBufFree(&db);
+#else
+    streamWriterConfig zstd_cfg = makeWriterConfig(ALGO_ZSTD, 3, STREAM_KIND_RDB);
+    streamWriter zstd_writer;
+    ASSERT_EQ(streamWriterInit(&zstd_writer, &zstd_cfg, emitToDynamicBuf, &db), -1);
+#endif
 
     /* ALGO_NONE should fail */
     streamWriterConfig bad_cfg = makeWriterConfig(ALGO_NONE, 0, STREAM_KIND_RDB);
@@ -852,6 +872,9 @@ TEST_F(CompressionTest, streamWriterRoundTrip) {
 }
 
 TEST_F(CompressionTest, zstdStreamWriterRoundTrip) {
+#ifndef HAVE_ZSTD
+    GTEST_SKIP() << "ZSTD support is not compiled in";
+#else
     DynamicBuf db;
     dynamicBufInit(&db);
 
@@ -889,6 +912,7 @@ TEST_F(CompressionTest, zstdStreamWriterRoundTrip) {
 
     streamReaderFree(&reader);
     dynamicBufFree(&db);
+#endif
 }
 
 /* --- Test: a single large write is chunked internally without changing

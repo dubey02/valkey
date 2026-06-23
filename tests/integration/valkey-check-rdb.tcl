@@ -2,6 +2,13 @@ proc get_function_code {args} {
     return [format "#!%s name=%s\nserver.register_function('%s', function(KEYS, ARGV)\n %s \nend)" [lindex $args 0] [lindex $args 1] [lindex $args 2] [lindex $args 3]]
 }
 
+proc rdbcompression_supported {client mode} {
+    set old [lindex [$client config get rdbcompression] 1]
+    set supported [expr {[catch {$client config set rdbcompression $mode}] == 0}]
+    catch {$client config set rdbcompression $old}
+    return $supported
+}
+
 tags {"check-rdb external:skip logreqres:skip"} {
     test {Check old valid RDB} {
         catch {
@@ -68,6 +75,10 @@ tags {"check-rdb network external:skip logreqres:skip"} {
         }
 
         test "test valkey-check-rdb validates ZSTD-compressed RDB frame" {
+            if {![rdbcompression_supported r zstd-stream]} {
+                skip "zstd-stream is not supported by this build"
+            }
+
             r flushall
             r config set rdbcompression zstd-stream
             r set zstd:key [string repeat "payload " 200]

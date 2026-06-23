@@ -258,13 +258,46 @@ endif
 # Include paths to dependencies
 FINAL_CFLAGS+= -I../deps/libvalkey/include -I../deps/linenoise -I../deps/hdr_histogram -I../deps/fpconv -I../deps/fast_float -I../deps/lz4
 
-ZSTD_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libzstd 2>/dev/null)
-ZSTD_LIBS ?= $(shell $(PKG_CONFIG) --libs libzstd 2>/dev/null)
-ifeq ($(strip $(ZSTD_LIBS)),)
-	ZSTD_LIBS=-lzstd
+# Zstandard support is auto-detected by default. Use BUILD_ZSTD=yes to require
+# it, or BUILD_ZSTD=no to build without zstd-stream support.
+BUILD_ZSTD ?= auto
+BUILD_WITH_ZSTD=no
+ZSTD_SERVER_OBJ=
+ZSTD_CFLAGS ?=
+ZSTD_LIBS ?=
+
+ifneq ($(filter $(BUILD_ZSTD),yes no auto),$(BUILD_ZSTD))
+$(error BUILD_ZSTD must be yes, no, or auto)
 endif
-FINAL_CFLAGS += $(ZSTD_CFLAGS)
-FINAL_LIBS += $(ZSTD_LIBS)
+
+ZSTD_PKGCONFIG := $(shell $(PKG_CONFIG) --exists libzstd >/dev/null 2>&1 && echo $$?)
+ifeq ($(BUILD_ZSTD),yes)
+	BUILD_WITH_ZSTD=yes
+else ifeq ($(BUILD_ZSTD),auto)
+ifeq ($(ZSTD_PKGCONFIG),0)
+	BUILD_WITH_ZSTD=yes
+endif
+ifneq ($(strip $(ZSTD_LIBS)),)
+	BUILD_WITH_ZSTD=yes
+endif
+endif
+
+ifeq ($(BUILD_WITH_ZSTD),yes)
+ifeq ($(ZSTD_PKGCONFIG),0)
+ifeq ($(strip $(ZSTD_CFLAGS)),)
+	ZSTD_CFLAGS := $(shell $(PKG_CONFIG) --cflags libzstd 2>/dev/null)
+endif
+ifeq ($(strip $(ZSTD_LIBS)),)
+	ZSTD_LIBS := $(shell $(PKG_CONFIG) --libs libzstd 2>/dev/null)
+endif
+endif
+ifeq ($(strip $(ZSTD_LIBS)),)
+	ZSTD_LIBS := -lzstd
+endif
+	FINAL_CFLAGS += -DHAVE_ZSTD $(ZSTD_CFLAGS)
+	FINAL_LIBS += $(ZSTD_LIBS)
+	ZSTD_SERVER_OBJ=compression_zstd.o
+endif
 
 # Lua scripting engine module
 ifeq ($(BUILD_LUA),no)
@@ -498,7 +531,7 @@ ENGINE_SERVER_OBJ = \
     commands.o \
     compression.o \
     compression_lz4.o \
-    compression_zstd.o \
+    $(ZSTD_SERVER_OBJ) \
     compression_stream.o \
     compression_rio.o \
     config.o \
@@ -692,6 +725,10 @@ persist-settings: distclean
 	echo MALLOC=$(MALLOC) >> .make-settings
 	echo BUILD_TLS=$(BUILD_TLS) >> .make-settings
 	echo BUILD_RDMA=$(BUILD_RDMA) >> .make-settings
+	echo BUILD_ZSTD=$(BUILD_ZSTD) >> .make-settings
+	echo BUILD_WITH_ZSTD=$(BUILD_WITH_ZSTD) >> .make-settings
+	echo ZSTD_CFLAGS=$(ZSTD_CFLAGS) >> .make-settings
+	echo ZSTD_LIBS=$(ZSTD_LIBS) >> .make-settings
 	echo USE_SYSTEMD=$(USE_SYSTEMD) >> .make-settings
 	echo BUILD_LUA=$(BUILD_LUA) >> .make-settings
 	echo USE_LIBBACKTRACE=$(USE_LIBBACKTRACE) >> .make-settings
