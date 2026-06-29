@@ -715,18 +715,18 @@ void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int uni
         return;
     }
 
+    /* If the `milliseconds` have expired, then we don't need to set it into the
+     * database, and then wait for the active expire to delete it, it is wasteful.
+     * If the key already exists, delete it. */
+    if (expire && checkAlreadyExpired(milliseconds)) {
+        if (o) deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
+        addReplyNull(c);
+        return;
+    }
+
     if (o) {
         if (checkType(c, o, OBJ_STRING)) return;
         if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
-
-        /* If the `milliseconds` have expired, then we don't need to set it into the
-         * database, and then wait for the active expire to delete it, it is wasteful.
-         * If the key already exists, delete it. */
-        if (expire && checkAlreadyExpired(milliseconds)) {
-            deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
-            addReplyNull(c);
-            return;
-        }
     }
 
     oldvalue = value;
@@ -862,7 +862,7 @@ void incrbyfloatCommand(client *c) {
      * database, and then wait for the active expire to delete it, it is wasteful.
      * If the key already exists, delete it. */
     if (expire && checkAlreadyExpired(milliseconds)) {
-        deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
+        if (o) deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
         addReplyNull(c);
         return;
     }

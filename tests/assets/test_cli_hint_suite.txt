@@ -6,9 +6,9 @@
 "GET abc " ""
 
 # Command with two args: DECRBY key decrement
-"DECRBY xyz 2 " "[NX|XX|EX ex|PX px]"
-"DECRBY xyz " "decrement [NX|XX|EX ex|PX px]"
-"DECRBY " "key decrement [NX|XX|EX ex|PX px]"
+"DECRBY xyz 2 " "[NX|XX] [EX ex|PX px]"
+"DECRBY xyz " "decrement [NX|XX] [EX ex|PX px]"
+"DECRBY " "key decrement [NX|XX] [EX ex|PX px]"
 
 # Command with optional arg: LPOP key [count]
 "LPOP key " "[count]"
