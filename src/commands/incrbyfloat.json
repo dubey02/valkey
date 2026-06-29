@@ -52,7 +52,7 @@
                 "type": "double"
             },
             {
-                "name": "expiration",
+                "name": "condition",
                 "type": "oneof",
                 "optional": true,
                 "arguments": [
@@ -67,7 +67,14 @@
                         "type": "pure-token",
                         "token": "XX",
                         "since": "10.0.0"
-                    },
+                    }
+                ]
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
                     {
                         "name": "ex",
                         "type": "integer",
