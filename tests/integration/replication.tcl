@@ -78,164 +78,83 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
-        test {INCR replication, should not remove existing expiry} {
-            r set extestkeepttl 1 EX 100
-            r incr extestkeepttl
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get extestkeepttl] 2
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl extestkeepttl] 0
-            assert_morethan [$B ttl extestkeepttl] 0
-            assert_equal [$A debug digest] [$B debug digest]
+        foreach {cmd init_val expected_val ttl_cmd} {
+            incr  {}   1   ttl
+            decr  100  99  ttl
+        } {
+            test "$cmd replication, should not remove expiry in seconds" {
+                if {$init_val ne {}} { r set ${cmd}extest $init_val }
+                r $cmd ${cmd}extest EX 100
+                wait_for_ofs_sync $A $B
+                assert_equal [$A get ${cmd}extest] $expected_val
+                assert_equal [$B get ${cmd}extest] $expected_val
+                assert_morethan [$A $ttl_cmd ${cmd}extest] 0
+                assert_morethan [$B $ttl_cmd ${cmd}extest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd replication, should not remove expiry in milliseconds" {
+                if {$init_val ne {}} { r set ${cmd}pxtest $init_val }
+                r $cmd ${cmd}pxtest PX 100000
+                wait_for_ofs_sync $A $B
+                assert_equal [$A get ${cmd}pxtest] $expected_val
+                assert_equal [$B get ${cmd}pxtest] $expected_val
+                assert_morethan [$A p$ttl_cmd ${cmd}pxtest] 0
+                assert_morethan [$B p$ttl_cmd ${cmd}pxtest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd with already-expired PXAT should delete existing key and return null" {
+                r set ${cmd}testalreadyexpired 5
+                assert_equal [r $cmd ${cmd}testalreadyexpired PXAT [expr {[clock milliseconds] - 10000}]] {}
+                assert_equal [r exists ${cmd}testalreadyexpired] 0
+                wait_for_ofs_sync $A $B
+                assert_equal [$A exists ${cmd}testalreadyexpired] 0
+                assert_equal [$B exists ${cmd}testalreadyexpired] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
         }
 
-        test {INCR with already-expired expiry should delete existing key and return null} {
-            r set incrtestalreadyexpired 5
-            # Use PXAT with a timestamp guaranteed to be in the past
-            set past_ms [expr {[clock milliseconds] - 10000}]
-            assert_equal [r incr incrtestalreadyexpired PXAT $past_ms] {}
-            assert_equal [r exists incrtestalreadyexpired] 0
-            wait_for_ofs_sync $A $B
-            assert_equal [$A exists incrtestalreadyexpired] 0
-            assert_equal [$B exists incrtestalreadyexpired] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
+        foreach {cmd amount init_val expected_val ttl_cmd pttl_cmd} {
+            incrby      1    {}  1   ttl   pttl
+            decrby      1    2   1   ttl   pttl
+            incrbyfloat 0.1  {}  {}  pttl  pttl
+        } {
+            test "$cmd replication, should not remove expiry in seconds" {
+                if {$init_val ne {}} { r set ${cmd}extest $init_val }
+                r $cmd ${cmd}extest $amount EX 100
+                wait_for_ofs_sync $A $B
+                if {$expected_val ne {}} {
+                    assert_equal [$A get ${cmd}extest] $expected_val
+                    assert_equal [$B get ${cmd}extest] $expected_val
+                }
+                assert_morethan [$A $ttl_cmd ${cmd}extest] 0
+                assert_morethan [$B $ttl_cmd ${cmd}extest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
 
-        test {INCR replication, should not remove expiry in seconds} {
-            r incr extest EX 100
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get extest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl extest] 0
-            assert_morethan [$B ttl extest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
+            test "$cmd replication, should not remove expiry in milliseconds" {
+                if {$init_val ne {}} { r set ${cmd}pxtest $init_val }
+                r $cmd ${cmd}pxtest $amount PX 100000
+                wait_for_ofs_sync $A $B
+                if {$expected_val ne {}} {
+                    assert_equal [$A get ${cmd}pxtest] $expected_val
+                    assert_equal [$B get ${cmd}pxtest] $expected_val
+                }
+                assert_morethan [$A $pttl_cmd ${cmd}pxtest] 0
+                assert_morethan [$B $pttl_cmd ${cmd}pxtest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
 
-        test {INCR replication, should not remove expire in milliseconds} {
-            r incr pxtest PX 100000
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get pxtest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A pttl pxtest] 0
-            assert_morethan [$B pttl pxtest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {DECR replication, should not remove expire in seconds} {
-            r set dcextest 100
-            r decr dcextest EX 100
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get dcextest] 99
-            assert_equal [$B get dcextest] 99
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl dcextest] 0
-            assert_morethan [$B ttl dcextest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {DECR replication, should not remove expire in milliseconds} {
-            r set dcpxtest 100
-            r decr dcpxtest PX 100000
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get dcpxtest] 99
-            assert_equal [$B get dcpxtest] 99
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A pttl dcpxtest] 0
-            assert_morethan [$B pttl dcpxtest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBY replication, should not remove expire in seconds} {
-            r incrby incrbyextest 1 EX 100
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get incrbyextest] 1
-            assert_equal [$B get incrbyextest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl incrbyextest] 0
-            assert_morethan [$B ttl incrbyextest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBY replication, should not remove expire in milliseconds} {
-            r incrby incrbypxtest 1 PX 100000
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get incrbypxtest] 1
-            assert_equal [$B get incrbypxtest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A pttl incrbypxtest] 0
-            assert_morethan [$B pttl incrbypxtest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {DECRBY replication, should not remove expire in seconds} {
-            r set decrbyextest 2
-            r decrby decrbyextest 1 EX 100
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get decrbyextest] 1
-            assert_equal [$B get decrbyextest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl decrbyextest] 0
-            assert_morethan [$B ttl decrbyextest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {DECRBY replication, should not remove expire in milliseconds} {
-            r set decrbypxtest 2
-            r decrby decrbypxtest 1 PX 100000
-            wait_for_ofs_sync $A $B
-            # Verify the value was incremented correctly on the replica
-            assert_equal [$A get decrbypxtest] 1
-            assert_equal [$B get decrbypxtest] 1
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A pttl decrbypxtest] 0
-            assert_morethan [$B pttl decrbypxtest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBYFLOAT replication, should not remove expire in seconds} {
-            r set incrbyfloatextest 1 EX 100
-            r incrbyfloat incrbyfloatextest 0.1
-            wait_for_ofs_sync $A $B
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A ttl incrbyfloatextest] 0
-            assert_morethan [$B ttl incrbyfloatextest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBYFLOAT replication, should not remove expire in milliseconds} {
-            r incrbyfloat incrbyfloatpxtest 0.1 PX 10000
-            wait_for_ofs_sync $A $B
-            # Verify the TTL was replicated and not removed
-            assert_morethan [$A pttl incrbyfloatpxtest] 0
-            assert_morethan [$B pttl incrbyfloatpxtest] 0
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBYFLOAT replication, should not remove expire} {
-            r set test 1 EX 100
-            r incrbyfloat test 0.1
-            wait_for_ofs_sync $A $B
-            assert_equal [$A debug digest] [$B debug digest]
-        }
-
-        test {INCRBYFLOAT with already-expired expiry should delete existing key and return null} {
-            r set incrbyfloattestalreadyexpired 5
-            # Use PXAT with a timestamp guaranteed to be in the past
-            set past_ms [expr {[clock milliseconds] - 10000}]
-            assert_equal [r incrbyfloat incrbyfloattestalreadyexpired 1.1 PXAT $past_ms] {}
-            assert_equal [r exists incrbyfloattestalreadyexpired] 0
-            wait_for_ofs_sync $A $B
-            assert_equal [$A exists incrbyfloattestalreadyexpired] 0
-            assert_equal [$B exists incrbyfloattestalreadyexpired] 0
-            assert_equal [$A debug digest] [$B debug digest]
+            test "$cmd with already-expired PXAT should delete existing key and return null" {
+                r set ${cmd}testalreadyexpired 5
+                assert_equal [r $cmd ${cmd}testalreadyexpired $amount PXAT [expr {[clock milliseconds] - 10000}]] {}
+                assert_equal [r exists ${cmd}testalreadyexpired] 0
+                wait_for_ofs_sync $A $B
+                assert_equal [$A exists ${cmd}testalreadyexpired] 0
+                assert_equal [$B exists ${cmd}testalreadyexpired] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
         }
 
         test {GETSET replication} {

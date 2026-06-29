@@ -1147,93 +1147,169 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         close_replication_stream $repl
     } {} {needs:repl}
 
-    test "INCR NX creates key if missing" {
-    r del counter
-    assert_equal 1 [r incr counter NX]
-    assert_equal 1 [r get counter]
-    }
+    foreach {cmd init_val xx_expected nx_expected} {
+        incr  5   6  1
+        decr  5   4 -1
+    } {
+        test "$cmd XX modifies existing key" {
+            r set counter $init_val
+            assert_equal $xx_expected [r $cmd counter XX]
+        }
 
-    test "INCR NX does not modify existing key" {
-        r set counter 10
-        assert_equal {} [r incr counter NX]
-        assert_equal 10 [r get counter]
-    }
+        test "$cmd XX does not create missing key" {
+            r del counter
+            assert_equal {} [r $cmd counter XX]
+            assert_equal {} [r get counter]
+        }
 
-    test "INCR XX modifies existing key" {
-        r set counter 5
-        assert_equal 6 [r incr counter XX]
-    }
+        test "$cmd NX creates key if missing" {
+            r del counter
+            assert_equal $nx_expected [r $cmd counter NX]
+            assert_equal $nx_expected [r get counter]
+        }
 
-    test "INCR XX does not create missing key" {
-        r del counter
-        assert_equal {} [r incr counter XX]
-        assert_equal {} [r get counter]
-    }
-
-    test "INCR sets EX expiration" {
-        r del counter
-
-        assert_equal 1 [r incr counter EX 5]
-        assert_equal 1 [r get counter]
-        set ttl [r ttl counter]
-        if {$ttl <= 0 || $ttl > 5} {
-            fail "TTL is out of expected range: $ttl"
+        test "$cmd sets EX expiration" {
+            r del counter
+            assert_equal $nx_expected [r $cmd counter EX 5]
+            assert_equal $nx_expected [r get counter]
+            set ttl [r ttl counter]
+            if {$ttl <= 0 || $ttl > 5} {
+                fail "TTL is out of expected range: $ttl"
+            }
         }
     }
 
-    test "INCRBY NX does not modify existing key" {
-        r set counter 10
-        assert_equal {} [r incrby counter 1 NX]
-        assert_equal 10 [r get counter]
-    }
+    foreach {cmd amount init_val xx_expected nx_expected} {
+        incrby      1    5   6   1
+        decrby      1    5   4  -1
+        incrbyfloat 1.0  5   6   1
+    } {
+        # Happy path
+        test "$cmd NX does not modify existing key" {
+            r set counter $init_val
+            assert_equal {} [r $cmd counter $amount NX]
+            assert_equal $init_val [r get counter]
+        }
 
-    test "INCRBY XX modifies existing key" {
-        r set counter 5
-        assert_equal 6 [r incrby counter 1 XX]
-    }
+        test "$cmd XX modifies existing key" {
+            r set counter $init_val
+            assert_equal $xx_expected [r $cmd counter $amount XX]
+        }
 
-    test "INCRBY XX does not create missing key" {
-        r del counter
-        assert_equal {} [r incrby counter 1 XX]
-        assert_equal {} [r get counter]
-    }
+        test "$cmd XX does not create missing key" {
+            r del counter
+            assert_equal {} [r $cmd counter $amount XX]
+            assert_equal {} [r get counter]
+        }
 
-    test "INCRBY sets EX expiration" {
-        r del counter
+        test "$cmd sets EX expiration" {
+            r del counter
+            assert_equal $nx_expected [r $cmd counter $amount EX 5]
+            assert_equal $nx_expected [r get counter]
+            set ttl [r ttl counter]
+            if {$ttl <= 0 || $ttl > 5} {
+                fail "TTL is out of expected range: $ttl"
+            }
+        }
 
-        assert_equal 1 [r incrby counter 1 EX 5]
-        assert_equal 1 [r get counter]
-        set ttl [r ttl counter]
-        if {$ttl <= 0 || $ttl > 5} {
-            fail "TTL is out of expected range: $ttl"
+        # Unhappy path
+        test "$cmd rejects unknown option" {
+            catch {r $cmd counter $amount INVALID} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects NX and XX together" {
+            catch {r $cmd counter $amount NX XX} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with no value" {
+            catch {r $cmd counter $amount EX} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX 0" {
+            catch {r $cmd counter $amount EX 0} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with negative value" {
+            catch {r $cmd counter $amount EX -1} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with non-integer value" {
+            catch {r $cmd counter $amount EX abc} err
+            assert_match "*ERR*" $err
         }
     }
 
-    test "INCRBYFLOAT NX does not modify existing key" {
-        r set counter 10
-        assert_equal {} [r incrbyfloat counter 1.0 NX]
-        assert_equal 10 [r get counter]
+    # Past PXAT tests
+    foreach {cmd amount} {
+        incr        {}
+        incrbyfloat 1.0
+    } {
+        set base [expr {$amount eq {} ? [list r $cmd counter] : [list r $cmd counter $amount]}]
+        set past_pxat [expr {[clock milliseconds] - 1000}]
+
+        test "$cmd on non-existent key with past PXAT creates and immediately expires key" {
+            r del counter
+            {*}$base PXAT $past_pxat
+            assert_equal {} [r get counter]
+        }
+
+        test "$cmd on existing key with past PXAT expires key" {
+            r set counter 5
+            {*}$base PXAT $past_pxat
+            assert_equal {} [r get counter]
+        }
     }
 
-    test "INCRBYFLOAT XX modifies existing key" {
-        r set counter 5
-        assert_equal 6 [r incrbyfloat counter 1.0 XX]
-    }
+    foreach {cmd amount} {
+        incr        {}
+        decr        {}
+        incrby      1
+        decrby      1
+        incrbyfloat 1.0
+    } {
+        set base [expr {$amount eq {} ? [list r $cmd counter] : [list r $cmd counter $amount]}]
 
-    test "INCRBYFLOAT XX does not create missing key" {
-        r del counter
-        assert_equal {} [r incrbyfloat counter 1.0 XX]
-        assert_equal {} [r get counter]
-    }
+        test "$cmd NX + EX creates key with expiration" {
+            r del counter
+            {*}$base NX EX 5
+            assert_equal 1 [r exists counter]
+            set ttl [r ttl counter]
+            if {$ttl <= 0 || $ttl > 5} {
+                fail "TTL is out of expected range: $ttl"
+            }
+        }
 
-    test "INCRBYFLOAT sets EX expiration" {
-        r del counter
+        test "$cmd NX + EX does not modify existing key" {
+            r set counter 5
+            assert_equal {} [{*}$base NX EX 5]
+            assert_equal 5 [r get counter]
+            assert_equal -1 [r ttl counter]
+        }
 
-        assert_equal 1 [r incrbyfloat counter 1.0 EX 5]
-        assert_equal 1 [r get counter]
-        set ttl [r ttl counter]
-        if {$ttl <= 0 || $ttl > 5} {
-            fail "TTL is out of expected range: $ttl"
+        test "$cmd XX + EX modifies existing key and sets expiration" {
+            r set counter 5
+            {*}$base XX EX 5
+            assert_equal 1 [r exists counter]
+            set ttl [r ttl counter]
+            if {$ttl <= 0 || $ttl > 5} {
+                fail "TTL is out of expected range: $ttl"
+            }
+        }
+
+        test "$cmd XX + EX does not create missing key" {
+            r del counter
+            assert_equal {} [{*}$base XX EX 5]
+            assert_equal {} [r get counter]
+        }
+
+        test "$cmd NX + XX rejected" {
+            catch {r $cmd counter $amount NX XX} err
+            assert_match "*ERR*" $err
         }
     }
 
