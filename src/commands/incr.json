@@ -1,6 +1,6 @@
 {
     "INCR": {
-        "summary": "Increments the integer value of a key by one, optionally setting expiration or applying NX/XX conditions.",
+        "summary": "Increments the integer value of a key by one. Uses 0 as initial value if the key doesn't exist.",
         "complexity": "O(1)",
         "group": "string",
         "since": "1.0.0",

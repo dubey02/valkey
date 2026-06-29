@@ -1395,6 +1395,11 @@ start_server {tags {"hashexpire"}} {
 
     #################### HPERSIST ##################
 
+    test {HPERSIST - wrong type key returns error} {
+        r SET mystr hello
+        assert_error {*WRONGTYPE*} {r HPERSIST mystr FIELDS 1 f1}
+    }
+
     test "HPERSIST - field does not exist" {
         r FLUSHALL
         r hset myhash field1 value1
@@ -2838,7 +2843,7 @@ tags {"aof external:skip"} {
 
                 # Create 10 fields with short expiry
                 for {set i 11} {$i <= 20} {incr i} {
-                    r HSETEX myhash PXAT [expr {[clock milliseconds] + 10}] FIELDS 1 f$i v$i ;# 10 PXAT to aof
+                    r HSETEX myhash PX 10 FIELDS 1 f$i v$i ;# 10 PXAT to aof
                 }
 
                 # Create 10 fields with expire 0
