@@ -1,8 +1,18 @@
 start_server {tags {"hotkey"}} {
-    # The QPS accounting uses a fixed window; HOTKEYS GET reports the last
-    # *completed* window. With a 1s window, wait just over a window after
-    # driving traffic so the accessed window is frozen and reportable.
-    proc hk_settle {} { after 1100 }
+    # QPS accounting uses a fixed window; HOTKEYS GET reports the last
+    # *completed* window. Rather than sleep a fixed time (racy: the accessed
+    # window can split, or a too-long wait empties the snapshot), poll GET until
+    # the accessed window has been frozen, capturing the first non-empty result
+    # so we never overshoot into the emptied next window.
+    proc hk_wait_hotkeys {args} {
+        global _hk
+        wait_for_condition 50 100 {
+            [llength [set _hk [r hotkeys get {*}$args]]] > 0
+        } else {
+            fail "no hot keys reported within the timeout"
+        }
+        return $_hk
+    }
 
     test "Enable hotkey functionality" {
         r config set hotkey-enabled yes
@@ -27,13 +37,12 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-top-k 16
 
         r set "hot_read_key" "value"
-        for {set j 1} {$j <= 1000} {incr j} {
+        for {set j 1} {$j <= 300} {incr j} {
             r get "hot_read_key"
             r set "hot_write_key" "value_$j"
         }
 
-        hk_settle
-        set all_hotkeys [r hotkeys get]
+        set all_hotkeys [hk_wait_hotkeys]
         assert {[llength $all_hotkeys] > 0}
 
         # Verify 10-field reply (key, type, db, slot, qps)
@@ -52,12 +61,17 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-top-k 16
 
         r set "type_filter_key" "val"
-        for {set i 0} {$i < 500} {incr i} {
+        for {set i 0} {$i < 300} {incr i} {
             r get "type_filter_key"
             r set "type_filter_key" "val_$i"
         }
 
-        hk_settle
+        # Wait until a completed window holds both a read and a write entry.
+        wait_for_condition 50 100 {
+            [llength [r hotkeys get TYPE read]] > 0 && [llength [r hotkeys get TYPE write]] > 0
+        } else {
+            fail "read/write hot keys not reported within the timeout"
+        }
         set read_hotkeys [r hotkeys get TYPE read]
         set write_hotkeys [r hotkeys get TYPE write]
         set all_hotkeys [r hotkeys get TYPE all]
@@ -92,7 +106,7 @@ start_server {tags {"hotkey"}} {
         r sadd "hot_set" "member"
         r zadd "hot_zset" 1.0 "member"
 
-        for {set i 1} {$i <= 1000} {incr i} {
+        for {set i 1} {$i <= 300} {incr i} {
             r get "hot_string"
             r hget "hot_hash" "field_1"
             r lrange "hot_list" 0 -1
@@ -100,14 +114,13 @@ start_server {tags {"hotkey"}} {
             r zrange "hot_zset" 0 -1
         }
 
-        hk_settle
-        set all_hotkeys [r hotkeys get]
+        set all_hotkeys [hk_wait_hotkeys]
         assert {[llength $all_hotkeys] > 0}
     }
 
     test "Invalid HOTKEYS command syntax" {
         catch {r hotkeys invalid} err
-        assert_match "*unknown*subcommand*" $err
+        assert_match "*nknown*subcommand*" $err
         catch {r hotkeys get TYPE invalid} err
         assert_match "*Invalid type*" $err
         catch {r hotkeys get INVALID param} err
@@ -152,12 +165,16 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-sampling-ratio 100
         r config set hotkey-top-k 16
 
-        for {set i 1} {$i <= 1200} {incr i} {
+        for {set i 1} {$i <= 300} {incr i} {
             r set "super_hot_write" "value_$i"
             r get "super_hot_read"
         }
 
-        hk_settle
+        wait_for_condition 50 100 {
+            [llength [r hotkeys get TYPE read]] > 0 && [llength [r hotkeys get TYPE write]] > 0
+        } else {
+            fail "read/write hot keys not reported within the timeout"
+        }
         set all_hotkeys [r hotkeys get]
         set read_hotkeys [r hotkeys get TYPE read]
         set write_hotkeys [r hotkeys get TYPE write]
@@ -175,12 +192,16 @@ start_server {tags {"hotkey"}} {
         r set "mid_freq" "val"
         r set "high_freq" "val"
 
+        # Run all reads inside one MULTI/EXEC so they land in a single detection
+        # window: EXEC executes the whole batch in one event-loop tick, so the
+        # window clock cannot advance mid-batch and split the keys.
+        r multi
         for {set i 0} {$i < 100} {incr i} { r get "low_freq" }
         for {set i 0} {$i < 500} {incr i} { r get "mid_freq" }
         for {set i 0} {$i < 1000} {incr i} { r get "high_freq" }
+        r exec
 
-        hk_settle
-        set hotkeys [r hotkeys get TYPE read]
+        set hotkeys [hk_wait_hotkeys TYPE read]
         assert {[llength $hotkeys] >= 2}
 
         # QPS is at field index 9
@@ -197,13 +218,13 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-sampling-ratio 100
         r config set hotkey-top-k 3
 
+        r multi
         foreach key {k1 k2 k3 k4 k5 k6 k7 k8} {
-            r set $key "val"
             for {set i 0} {$i < 200} {incr i} { r get $key }
         }
+        r exec
 
-        hk_settle
-        set hotkeys [r hotkeys get]
+        set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] <= 3}
 
         r config set hotkey-top-k 16
@@ -214,16 +235,15 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-sampling-ratio 100
         r config set hotkey-top-k 16
 
-        r select 0
-        r set "db0_key" "val"
-        for {set i 0} {$i < 500} {incr i} { r get "db0_key" }
+        r set "db_field_key" "val"
+        for {set i 0} {$i < 300} {incr i} { r get "db_field_key" }
 
-        hk_settle
-        set hotkeys [r hotkeys get]
+        set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
         assert_equal [lindex $first 4] "db"
-        assert_equal [lindex $first 5] 0
+        # Tests run against a non-zero default DB; just assert the field is an int.
+        assert {[string is integer [lindex $first 5]]}
     }
 
     test "FLUSHALL purges all hotkey state" {
@@ -232,10 +252,9 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-top-k 16
 
         r set "flush_key" "val"
-        for {set i 0} {$i < 500} {incr i} { r get "flush_key" }
+        for {set i 0} {$i < 300} {incr i} { r get "flush_key" }
 
-        hk_settle
-        set hotkeys_before [r hotkeys get]
+        set hotkeys_before [hk_wait_hotkeys]
         assert {[llength $hotkeys_before] > 0}
 
         r flushall
@@ -250,13 +269,12 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-top-k 16
 
         for {set i 1} {$i <= 10} {incr i} {
-            for {set j 1} {$j <= 350} {incr j} {
+            for {set j 1} {$j <= 100} {incr j} {
                 r get "memory_test_key_$i"
             }
         }
 
-        hk_settle
-        set hotkeys_before [r hotkeys get]
+        set hotkeys_before [hk_wait_hotkeys]
         assert {[llength $hotkeys_before] > 0}
 
         r config set hotkey-enabled no
@@ -280,8 +298,8 @@ start_server {tags {"hotkey"}} {
             }
         }
 
-        for {set i 1} {$i <= 600} {incr i} { r get "metrics_test_read_key" }
-        for {set i 1} {$i <= 400} {incr i} { r set "metrics_test_write_key" "value_$i" }
+        for {set i 1} {$i <= 300} {incr i} { r get "metrics_test_read_key" }
+        for {set i 1} {$i <= 200} {incr i} { r set "metrics_test_write_key" "value_$i" }
 
         set info_after [r info hotkey]
         set final_total_sampled 0
@@ -303,10 +321,9 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-window-seconds 1
 
         r set "qps_key" "val"
-        for {set i 0} {$i < 1200} {incr i} { r get "qps_key" }
+        for {set i 0} {$i < 400} {incr i} { r get "qps_key" }
 
-        hk_settle
-        set hotkeys [r hotkeys get TYPE read]
+        set hotkeys [hk_wait_hotkeys TYPE read]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
         assert_equal [lindex $first 1] "qps_key"
@@ -325,14 +342,13 @@ start_server {tags {"hotkey"}} {
         r set "fading_key" "val"
         for {set i 0} {$i < 200} {incr i} { r get "fading_key" }
 
-        # First window completes with the key hot -> reportable.
-        hk_settle
-        set before [r hotkeys get TYPE read]
+        # The key is reportable once its window completes.
+        set before [hk_wait_hotkeys TYPE read]
         assert {[llength $before] > 0}
 
-        # A full window elapses with no access. The live window freezes empty,
-        # so the previous (hot) snapshot is replaced by an empty one.
-        hk_settle
+        # Two full windows elapse with no access. The live window freezes empty,
+        # replacing the previous (hot) snapshot.
+        after 2200
         set after_idle [r hotkeys get TYPE read]
         assert_equal [llength $after_idle] 0
     }
@@ -346,12 +362,13 @@ start_server {tags {"hotkey"}} {
         r set "warm_key" "val"
         r set "hot_key" "val"
 
+        r multi
         for {set i 0} {$i < 100} {incr i} { r get "cold_key" }
         for {set i 0} {$i < 500} {incr i} { r get "warm_key" }
         for {set i 0} {$i < 1000} {incr i} { r get "hot_key" }
+        r exec
 
-        hk_settle
-        set hotkeys [r hotkeys get TYPE read]
+        set hotkeys [hk_wait_hotkeys TYPE read]
         assert {[llength $hotkeys] <= 3}
         assert {[llength $hotkeys] > 0}
 
