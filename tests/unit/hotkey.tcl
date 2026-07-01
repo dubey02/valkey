@@ -107,7 +107,7 @@ start_server {tags {"hotkey"}} {
 
     test "Invalid HOTKEYS command syntax" {
         catch {r hotkeys invalid} err
-        assert_match "*nknown*subcommand*" $err
+        assert_match "*unknown*subcommand*" $err
         catch {r hotkeys get TYPE invalid} err
         assert_match "*Invalid type*" $err
         catch {r hotkeys get INVALID param} err

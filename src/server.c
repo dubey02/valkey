@@ -835,7 +835,6 @@ dictType sdsHashDictType = {
 };
 
 
-
 size_t clientHashtableTypeMetadataSize(void) {
     return sizeof(void *);
 }

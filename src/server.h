@@ -1727,12 +1727,13 @@ typedef struct {
 /* Space-Saving entry. Counts are exact integers (sampled hits) accumulated
  * within a fixed window; HOTKEYS GET reports the last completed window. */
 typedef struct {
-    sds key;            /* Key name */
-    size_t klen;        /* Cached key length (fast reject before memcmp) */
-    uint64_t count;     /* Estimated count (upper bound on true count) */
-    uint64_t error;     /* Max overestimate vs. true count */
-    int dbid;           /* Database id */
-    int slot;           /* Hash slot (0 in standalone mode) */
+    sds key;        /* Key name */
+    size_t klen;    /* Cached key length (fast reject before memcmp) */
+    uint32_t keyhash; /* Cached key hash (fast reject before memcmp) */
+    uint64_t count; /* Estimated count (upper bound on true count) */
+    uint64_t error; /* Max overestimate vs. true count */
+    int dbid;       /* Database id */
+    int slot;       /* Hash slot (0 in standalone mode) */
 } hotkeySSEntry;
 
 /* Frozen-window Space-Saving top-K tracker.
