@@ -1713,31 +1713,43 @@ typedef struct {
 } aofManifest;
 
 /*-----------------------------------------------------------------------------
- * Hotkey definition — Misra-Gries based hot key detection
+ * Hotkey definition (Space-Saving algorithm)
+ *
+ * Maintains K (key, count, error) entries. On overflow, the entry with the
+ * smallest count is evicted and replaced; the new entry's count becomes the
+ * evicted count + 1, and `error` records the maximum possible overestimate.
+ * For any tracked key, the true count is in [count - error, count].
  *----------------------------------------------------------------------------*/
 
-
-/* Misra-Gries summary: parallel arrays of at most max_keys entries.
- * Counts are decayed exponentially over time (time-anchored lazy decay)
- * instead of being reset on a fixed window boundary, so they reflect a
- * recency-weighted access rate. */
+/* Space-Saving entry. Counts are exact integers (sampled hits) accumulated
+ * within a fixed window; HOTKEYS GET reports the last completed window. */
 typedef struct {
-    sds *keys;            /* Key names (NULL = empty slot) */
-    uint32_t *key_lens;   /* Cached key lengths for fast-reject */
-    double *counters;     /* Decayed access count for key at position [i] */
-    double *decrements;   /* Decayed decrement (erosion) for key at position [i] */
-    int *dbs;             /* Database id for key at position [i] */
-    int *slots;           /* Hash slot for key at position [i] */
-    int max_keys;         /* Capacity (k) */
-    int size;             /* Current number of active entries */
-    uint64_t total;       /* Total observations (cumulative) */
-    uint64_t last_decay_us; /* Monotonic timestamp of last decay sweep */
-} hotkeyMGSummary;
+    sds key;            /* Key name */
+    size_t klen;        /* Cached key length (fast reject before memcmp) */
+    uint64_t count;     /* Estimated count (upper bound on true count) */
+    uint64_t error;     /* Max overestimate vs. true count */
+    int dbid;           /* Database id */
+    int slot;           /* Hash slot (0 in standalone mode) */
+} hotkeySSEntry;
 
-/* Hotkey manager: single global read + write summaries */
+/* Frozen-window Space-Saving top-K tracker.
+ * `entries` is the live summary being built during the current (open) window.
+ * `frozen` is an immutable snapshot of the previous, fully-completed window —
+ * that is what HOTKEYS GET reports, so a query never sees a partial window.
+ * Membership/min are found by linear scan (K is small). */
 typedef struct {
-    hotkeyMGSummary *read_summary;
-    hotkeyMGSummary *write_summary;
+    hotkeySSEntry *entries; /* Live window summary */
+    hotkeySSEntry *frozen;  /* Snapshot of the last completed window (read path) */
+    int capacity;           /* Max entries (K) */
+    int size;               /* Live entries */
+    int frozen_size;        /* Frozen entries */
+} hotkeySS;
+
+/* Hotkey manager: one Space-Saving summary per access type */
+typedef struct {
+    hotkeySS *read_ss;
+    hotkeySS *write_ss;
+    uint64_t window_start_us; /* Monotonic start of the current (open) window */
 } hotkeyManager;
 
 /*-----------------------------------------------------------------------------
@@ -2408,11 +2420,11 @@ struct valkeyServer {
     char *locale_collate;
     char *debug_context; /* A free-form string that has no impact on server except being included in a crash report. */
 
-    /* Hotkey parameters (Misra-Gries based detection) */
+    /* Hotkey parameters */
     int hotkey_enabled;                              /* Globally control the enabling / disabling of the hot key detection function. */
-    int hotkey_sampling_ratio;                       /* The ratio of hotkey sampling (1-100%). */
-    int hotkey_max_keys;                             /* Max tracked keys per slot (k). */
-    int hotkey_half_life_seconds;                    /* Exponential decay half-life in seconds. */
+    int hotkey_sampling_ratio;                       /* The ratio of hotkey sampling. */
+    int hotkey_top_k;                                /* Number of top keys to track per type (Space-Saving K). */
+    int hotkey_window_seconds;                       /* Length of the QPS accounting window in seconds. */
     unsigned long long hotkey_runtime_total_sampled; /* Total number of sampled keys */
     hotkeyManager *hotkey_manager;
 };
@@ -4260,20 +4272,17 @@ void hotkeysCommand(client *c);
 void hotkeysGetCommand(client *c);
 void hotkeysResetCommand(client *c);
 
-/* Hotkey (Misra-Gries) */
+/* Hotkey */
 int hotKeyEnabledCallback(const char **err);
-int hotKeyMaxKeysCallback(const char **err);
-hotkeyMGSummary *hotkeyMGSummaryNew(int max_keys);
-void hotkeyMGSummaryFree(hotkeyMGSummary *s);
-hotkeyManager *hotkeyManagerInit(int max_keys);
+int hotKeyTopKCallback(const char **err);
+hotkeyManager *hotkeyManagerInit(int top_k);
 void hotkeyManagerFree(hotkeyManager *manager);
 void hotkeyManagerReset(hotkeyManager *manager);
+void hotkeyPurgeAll(void);
+void hotkeyPurgeSlot(int slot);
+void hotkeyPurgeDb(int dbid);
 void writeHotKeyDetection(robj *key, int slot, int dbid);
 void readHotKeyDetection(robj *key, int slot, int dbid);
-void hotkeyPurgeSlot(int slot);
-void hotkeyPurgeAll(void);
-void hotkeyPurgeDb(int dbid);
-void hotkeyInvalidateKey(robj *key, int dbid);
 
 /* Helper functions for getting database id args from argv, argc */
 int *selectDbIdArgs(robj **argv, int argc, int *count);

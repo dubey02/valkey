@@ -1,7 +1,7 @@
 {
     "GET": {
         "summary": "Get the hottest keys ranked by decayed access rate",
-        "complexity": "O(N) where N is the number of tracked keys in the summary",
+        "complexity": "O(N) where N is the number of hot keys in the history",
         "group": "server",
         "since": "9.0.0",
         "arity": -2,
@@ -31,7 +31,7 @@
                     },
                     {
                         "name": "write",
-                        "type": "pure-token",
+                        "type": "pure-token", 
                         "token": "write"
                     },
                     {

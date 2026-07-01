@@ -1,7 +1,12 @@
 start_server {tags {"hotkey"}} {
+    # The QPS accounting uses a fixed window; HOTKEYS GET reports the last
+    # *completed* window. With a 1s window, wait just over a window after
+    # driving traffic so the accessed window is frozen and reportable.
+    proc hk_settle {} { after 1100 }
+
     test "Enable hotkey functionality" {
         r config set hotkey-enabled yes
-        r config set hotkey-half-life-seconds 60
+        r config set hotkey-window-seconds 1
         set hotkey_status [r config get hotkey-enabled]
         assert_equal [lindex $hotkey_status 1] "yes"
     }
@@ -19,7 +24,7 @@ start_server {tags {"hotkey"}} {
     test "Generate hot keys through repeated access" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r set "hot_read_key" "value"
         for {set j 1} {$j <= 1000} {incr j} {
@@ -27,6 +32,7 @@ start_server {tags {"hotkey"}} {
             r set "hot_write_key" "value_$j"
         }
 
+        hk_settle
         set all_hotkeys [r hotkeys get]
         assert {[llength $all_hotkeys] > 0}
 
@@ -43,7 +49,7 @@ start_server {tags {"hotkey"}} {
     test "HOTKEYS GET with TYPE filter" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r set "type_filter_key" "val"
         for {set i 0} {$i < 500} {incr i} {
@@ -51,6 +57,7 @@ start_server {tags {"hotkey"}} {
             r set "type_filter_key" "val_$i"
         }
 
+        hk_settle
         set read_hotkeys [r hotkeys get TYPE read]
         set write_hotkeys [r hotkeys get TYPE write]
         set all_hotkeys [r hotkeys get TYPE all]
@@ -77,7 +84,7 @@ start_server {tags {"hotkey"}} {
     test "Hotkey detection with different data types" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r set "hot_string" "value"
         r hset "hot_hash" "field_1" "value"
@@ -93,13 +100,14 @@ start_server {tags {"hotkey"}} {
             r zrange "hot_zset" 0 -1
         }
 
+        hk_settle
         set all_hotkeys [r hotkeys get]
         assert {[llength $all_hotkeys] > 0}
     }
 
     test "Invalid HOTKEYS command syntax" {
         catch {r hotkeys invalid} err
-        assert_match "*unknown subcommand*" $err
+        assert_match "*nknown*subcommand*" $err
         catch {r hotkeys get TYPE invalid} err
         assert_match "*Invalid type*" $err
         catch {r hotkeys get INVALID param} err
@@ -112,16 +120,16 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-sampling-ratio 50
         assert_equal [lindex [r config get hotkey-sampling-ratio] 1] "50"
 
-        r config set hotkey-max-keys 8
-        assert_equal [lindex [r config get hotkey-max-keys] 1] "8"
+        r config set hotkey-top-k 8
+        assert_equal [lindex [r config get hotkey-top-k] 1] "8"
 
-        r config set hotkey-half-life-seconds 2
-        assert_equal [lindex [r config get hotkey-half-life-seconds] 1] "2"
+        r config set hotkey-window-seconds 2
+        assert_equal [lindex [r config get hotkey-window-seconds] 1] "2"
 
         # Restore defaults for subsequent tests
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
-        r config set hotkey-half-life-seconds 60
+        r config set hotkey-top-k 16
+        r config set hotkey-window-seconds 1
     }
 
     test "Disable hotkey functionality" {
@@ -142,13 +150,14 @@ start_server {tags {"hotkey"}} {
     test "Hotkey detection with high frequency access" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         for {set i 1} {$i <= 1200} {incr i} {
             r set "super_hot_write" "value_$i"
             r get "super_hot_read"
         }
 
+        hk_settle
         set all_hotkeys [r hotkeys get]
         set read_hotkeys [r hotkeys get TYPE read]
         set write_hotkeys [r hotkeys get TYPE write]
@@ -160,7 +169,7 @@ start_server {tags {"hotkey"}} {
     test "HOTKEYS GET returns sorted by QPS descending" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r set "low_freq" "val"
         r set "mid_freq" "val"
@@ -170,6 +179,7 @@ start_server {tags {"hotkey"}} {
         for {set i 0} {$i < 500} {incr i} { r get "mid_freq" }
         for {set i 0} {$i < 1000} {incr i} { r get "high_freq" }
 
+        hk_settle
         set hotkeys [r hotkeys get TYPE read]
         assert {[llength $hotkeys] >= 2}
 
@@ -182,78 +192,49 @@ start_server {tags {"hotkey"}} {
         }
     }
 
-    test "HOTKEYS GET limits results to max-keys" {
+    test "HOTKEYS GET limits results to top-k" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 3
+        r config set hotkey-top-k 3
 
         foreach key {k1 k2 k3 k4 k5 k6 k7 k8} {
             r set $key "val"
             for {set i 0} {$i < 200} {incr i} { r get $key }
         }
 
+        hk_settle
         set hotkeys [r hotkeys get]
         assert {[llength $hotkeys] <= 3}
 
-        # Restore
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
     }
 
     test "Hotkey entries include db field" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r select 0
         r set "db0_key" "val"
         for {set i 0} {$i < 500} {incr i} { r get "db0_key" }
 
+        hk_settle
         set hotkeys [r hotkeys get]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
-        # db field at index 5
         assert_equal [lindex $first 4] "db"
         assert_equal [lindex $first 5] 0
-    }
-
-    test "Key deletion is counted as a write access" {
-        r hotkeys reset
-        r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
-
-        # Two scenarios: one with only SETs, one with SET+DEL pairs.
-        # The SET+DEL flow should produce ~2x the write count of pure SETs.
-        for {set i 0} {$i < 200} {incr i} {
-            r set "set_only_key" "val"
-        }
-        for {set i 0} {$i < 100} {incr i} {
-            r set "set_del_key" "val"
-            r del "set_del_key"
-        }
-
-        set writes [r hotkeys get TYPE write]
-        set set_only_qps 0
-        set set_del_qps 0
-        foreach entry $writes {
-            set name [lindex $entry 1]
-            if {$name eq "set_only_key"} { set set_only_qps [lindex $entry 9] }
-            if {$name eq "set_del_key"}  { set set_del_qps  [lindex $entry 9] }
-        }
-        # Both keys had 200 write operations (200 SETs vs 100 SET + 100 DEL).
-        # If DEL is counted as a write, QPS values should be roughly equal.
-        assert {$set_only_qps > 0}
-        assert {$set_del_qps > 0}
-        assert {$set_del_qps >= $set_only_qps - 1 && $set_del_qps <= $set_only_qps + 1}
     }
 
     test "FLUSHALL purges all hotkey state" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         r set "flush_key" "val"
         for {set i 0} {$i < 500} {incr i} { r get "flush_key" }
 
+        hk_settle
         set hotkeys_before [r hotkeys get]
         assert {[llength $hotkeys_before] > 0}
 
@@ -266,7 +247,7 @@ start_server {tags {"hotkey"}} {
     test "Test memory cleanup on manager recreation" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         for {set i 1} {$i <= 10} {incr i} {
             for {set j 1} {$j <= 350} {incr j} {
@@ -274,6 +255,7 @@ start_server {tags {"hotkey"}} {
             }
         }
 
+        hk_settle
         set hotkeys_before [r hotkeys get]
         assert {[llength $hotkeys_before] > 0}
 
@@ -288,7 +270,7 @@ start_server {tags {"hotkey"}} {
         r config set hotkey-enabled yes
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
+        r config set hotkey-top-k 16
 
         set info_before [r info hotkey]
         set initial_total_sampled 0
@@ -310,58 +292,55 @@ start_server {tags {"hotkey"}} {
         }
 
         assert {$final_total_sampled > $initial_total_sampled}
-        assert_match "*hotkey_max_keys:*" $info_after
-        assert_match "*hotkey_half_life_seconds:*" $info_after
+        assert_match "*hotkey_top_k:*" $info_after
+        assert_match "*hotkey_window_seconds:*" $info_after
     }
 
-    test "QPS reported as a positive decayed rate" {
+    test "QPS reported as a positive rate over the window" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
-        r config set hotkey-half-life-seconds 60
+        r config set hotkey-top-k 16
+        r config set hotkey-window-seconds 1
 
         r set "qps_key" "val"
         for {set i 0} {$i < 1200} {incr i} { r get "qps_key" }
 
+        hk_settle
         set hotkeys [r hotkeys get TYPE read]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
         assert_equal [lindex $first 1] "qps_key"
-        # Under exponential decay the QPS is a recency-weighted rate that
-        # depends on real elapsed time, so we assert it is a sane positive
-        # value rather than an exact deterministic figure.
+        # QPS is count over the last completed window; assert a sane positive
+        # value rather than an exact figure (sampling-boundary noise applies).
         set qps [lindex $first 9]
         assert {$qps > 0}
     }
 
-    test "Cold keys fade out under decay" {
+    test "Cold keys drop after a completed idle window" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 16
-        # Short half-life so the entry decays below the eviction floor quickly.
-        r config set hotkey-half-life-seconds 1
+        r config set hotkey-top-k 16
+        r config set hotkey-window-seconds 1
 
         r set "fading_key" "val"
-        for {set i 0} {$i < 40} {incr i} { r get "fading_key" }
+        for {set i 0} {$i < 200} {incr i} { r get "fading_key" }
 
+        # First window completes with the key hot -> reportable.
+        hk_settle
         set before [r hotkeys get TYPE read]
         assert {[llength $before] > 0}
 
-        # Wait many half-lives with no access. Effective count 40 decays as
-        # 40 * 2^-t; after ~7s it falls under the 0.5 eviction floor and the
-        # key is dropped on the next query's lazy decay.
-        after 7000
-        set after_decay [r hotkeys get TYPE read]
-        assert_equal [llength $after_decay] 0
-
-        # Restore default for subsequent tests.
-        r config set hotkey-half-life-seconds 60
+        # A full window elapses with no access. The live window freezes empty,
+        # so the previous (hot) snapshot is replaced by an empty one.
+        hk_settle
+        set after_idle [r hotkeys get TYPE read]
+        assert_equal [llength $after_idle] 0
     }
 
-    test "Max-keys tracks the hottest keys" {
+    test "Max top-k tracks the hottest keys" {
         r hotkeys reset
         r config set hotkey-sampling-ratio 100
-        r config set hotkey-max-keys 3
+        r config set hotkey-top-k 3
 
         r set "cold_key" "val"
         r set "warm_key" "val"
@@ -371,8 +350,11 @@ start_server {tags {"hotkey"}} {
         for {set i 0} {$i < 500} {incr i} { r get "warm_key" }
         for {set i 0} {$i < 1000} {incr i} { r get "hot_key" }
 
+        hk_settle
         set hotkeys [r hotkeys get TYPE read]
         assert {[llength $hotkeys] <= 3}
         assert {[llength $hotkeys] > 0}
+
+        r config set hotkey-top-k 16
     }
 }

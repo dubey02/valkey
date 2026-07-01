@@ -1,395 +1,448 @@
 #include "server.h"
-#include <math.h>
 
 /* ---------------------------------------------------------------------------
- * Misra-Gries hot key detection with lazy time-anchored exponential decay
+ * Frozen-window QPS accounting
  *
- * Uses a fixed-size array of k entries per slot. For small k (default 16),
- * linear scan is faster than dict hash+pointer-chase and the entire working
- * set fits in L1 cache (~1KB).
+ * Each Space-Saving summary accumulates exact integer counts during a fixed
+ * window of `hotkey-window-seconds`. When a window boundary is crossed (checked
+ * lazily on every observe and on HOTKEYS GET, anchored to the monotonic clock),
+ * the live summary is *frozen* into an immutable snapshot and a fresh window
+ * starts empty. HOTKEYS GET reports the last fully-completed window only, so:
  *
- * Instead of resetting the summary on a fixed window boundary, counts decay
- * exponentially toward zero over time. Decay is applied lazily (at most once
- * per tick) on access and on query, anchored to the monotonic clock — so a
- * stalled cron has no effect on accuracy. The decayed count of a key arriving
- * at a steady sampled rate r converges to r/lambda, so the access rate is
- * recovered as: qps = count * lambda * (100 / sampling_ratio).
+ *   - the reported QPS is never the partial, in-progress window divided by a
+ *     full window length (which would understate the rate), and
+ *   - it is robust to cron jitter / slow commands, since rotation is driven by
+ *     real elapsed time, not by a nominal timer tick.
  *
- * Theoretical guarantee: any key with a sustained share above 1/(k+1) of the
- * decayed traffic stays resident (no false negatives for true heavy hitters).
+ *   qps = (count - error/2) * (100 / sampling_ratio) / window_seconds
+ *
+ * computed with exact integer arithmetic — no floating point, no decay.
  * --------------------------------------------------------------------------*/
 
-/* ln(2), used to convert a half-life into a decay rate lambda = ln2/half_life. */
-#define HOTKEY_LN2 0.6931471805599453
-/* Amortize the O(k) decay sweep: advance decay at most once per this interval. */
-#define HOTKEY_DECAY_TICK_US 100000 /* 100ms */
-/* Evict an entry once its decayed effective count falls below this floor
- * (less than half a sampled hit) so faded keys release their slot. */
-#define HOTKEY_MIN_COUNT 0.5
-
 /* ===========================================================================
- * Command argument parsing helpers
- * ==========================================================================*/
-/* Hotkey filter type constants used by parseHotkeyFilterArgs / hotkeysGetCommand. */
-#define HOTKEY_FILTER_ALL   -1
-#define HOTKEY_FILTER_WRITE  0
-#define HOTKEY_FILTER_READ   1
-/* Parse [TYPE {read|write|all}] argument.
- * Returns C_OK on success, C_ERR on error (error reply already sent). */
-static int parseHotkeyFilterArgs(client *c, int start_idx, int *filter_type) {
-    int i = start_idx;
-
-    *filter_type = HOTKEY_FILTER_ALL;
-
-    while (i < c->argc) {
-        if (!strcasecmp(objectGetVal(c->argv[i]), "TYPE") && i + 1 < c->argc) {
-            char *t = objectGetVal(c->argv[i + 1]);
-            if (!strcasecmp(t, "read"))
-                *filter_type = HOTKEY_FILTER_READ;
-            else if (!strcasecmp(t, "write"))
-                *filter_type = HOTKEY_FILTER_WRITE;
-            else if (!strcasecmp(t, "all"))
-                *filter_type = HOTKEY_FILTER_ALL;
-            else {
-                addReplyError(c, "Invalid type. Use 'read', 'write', or 'all'");
-                return C_ERR;
-            }
-            i += 2;
-        } else {
-            addReplyError(c, "Syntax error. Use [TYPE {read|write|all}]");
-            return C_ERR;
-        }
-    }
-    return C_OK;
-}
-
-
-/* ===========================================================================
- * Misra-Gries summary operations
+ * Space-Saving algorithm for Top-K heavy hitters
+ *
+ * Reference: Metwally, Agrawal, El Abbadi (2005),
+ *   "Efficient Computation of Frequent and Top-k Elements in Data Streams".
+ *
+ * Maintains K (key, count, error) entries in the live window. Per observation:
+ *   1. If key already tracked: count++.
+ *   2. Else if room available (size < K): insert with count=1, error=0.
+ *   3. Else: replace the entry with the smallest count; new entry takes
+ *      count = min_count + 1, error = min_count.
+ *
+ * Guarantees (within a window):
+ *   - For any tracked key: true_count is in [count - error, count].
+ *   - Any key with true frequency f > N/K is guaranteed to be tracked.
+ *
+ * Storage: a flat unordered array of `capacity` live entries plus a `frozen`
+ * snapshot array of the previous window. K is small (default 16) so linear
+ * scans for membership / min are a few cache lines.
  * ==========================================================================*/
 
-hotkeyMGSummary *hotkeyMGSummaryNew(int max_keys) {
-    hotkeyMGSummary *s = zcalloc(sizeof(hotkeyMGSummary));
-    s->keys = zcalloc(max_keys * sizeof(sds));
-    s->key_lens = zcalloc(max_keys * sizeof(uint32_t));
-    s->counters = zcalloc(max_keys * sizeof(double));
-    s->decrements = zcalloc(max_keys * sizeof(double));
-    s->dbs = zcalloc(max_keys * sizeof(int));
-    s->slots = zcalloc(max_keys * sizeof(int));
-    s->max_keys = max_keys;
-    s->size = 0;
-    s->total = 0;
-    s->last_decay_us = getMonotonicUs();
-    return s;
+static hotkeySS *hotkeySSNew(int capacity) {
+    hotkeySS *ss = zcalloc(sizeof(hotkeySS));
+    ss->entries = zcalloc(capacity * sizeof(hotkeySSEntry));
+    ss->frozen = zcalloc(capacity * sizeof(hotkeySSEntry));
+    ss->capacity = capacity;
+    ss->size = 0;
+    ss->frozen_size = 0;
+    return ss;
 }
 
-void hotkeyMGSummaryFree(hotkeyMGSummary *s) {
-    int i;
-
-    if (!s) return;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i]) sdsfree(s->keys[i]);
+static void hotkeySSFree(hotkeySS *ss) {
+    if (!ss) return;
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key) sdsfree(ss->entries[i].key);
     }
-    zfree(s->keys);
-    zfree(s->key_lens);
-    zfree(s->counters);
-    zfree(s->decrements);
-    zfree(s->dbs);
-    zfree(s->slots);
-    zfree(s);
-}
-
-static void hotkeyMGSummaryReset(hotkeyMGSummary *s) {
-    int i;
-
-    if (!s) return;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i]) sdsfree(s->keys[i]);
-        s->keys[i] = NULL;
-        s->key_lens[i] = 0;
-        s->counters[i] = 0;
-        s->decrements[i] = 0;
-        s->dbs[i] = 0;
-        s->slots[i] = 0;
+    for (int i = 0; i < ss->frozen_size; i++) {
+        if (ss->frozen[i].key) sdsfree(ss->frozen[i].key);
     }
-    s->size = 0;
-    s->total = 0;
-    s->last_decay_us = getMonotonicUs();
+    zfree(ss->entries);
+    zfree(ss->frozen);
+    zfree(ss);
 }
 
-/* Lazy, time-anchored exponential decay.
- *
- * Advances all entries to `now_us` by multiplying their (counter, decrement)
- * pair by f = exp(-lambda * elapsed_seconds), at most once per tick so the
- * O(k) sweep is amortized and immune to cron stalls. Because both fields are
- * scaled equally, the effective Misra-Gries value (counter - decrement) is
- * scaled by the same f, preserving the algorithm's increment/decrement-by-1
- * semantics on the effective count. Entries whose effective count fades below
- * HOTKEY_MIN_COUNT are evicted to free their slot. */
-static void hotkeyDecayToNow(hotkeyMGSummary *s, uint64_t now_us) {
-    uint64_t dt;
-    double f, lambda;
-    int i;
+static void hotkeySSReset(hotkeySS *ss) {
+    if (!ss) return;
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key) sdsfree(ss->entries[i].key);
+        ss->entries[i].key = NULL;
+    }
+    for (int i = 0; i < ss->frozen_size; i++) {
+        if (ss->frozen[i].key) sdsfree(ss->frozen[i].key);
+        ss->frozen[i].key = NULL;
+    }
+    ss->size = 0;
+    ss->frozen_size = 0;
+}
 
-    if (!s || server.hotkey_half_life_seconds <= 0) return;
-    if (now_us <= s->last_decay_us) return; /* monotonic guard */
-    dt = now_us - s->last_decay_us;
-    if (dt < HOTKEY_DECAY_TICK_US) return; /* amortize the sweep */
+/* Freeze the live window into the snapshot and start a fresh empty window.
+ * Key ownership is moved (not copied) from the live array to the frozen array,
+ * so this is O(K) with no extra allocations. */
+static void hotkeySSRotate(hotkeySS *ss) {
+    if (!ss) return;
+    /* Release the previous snapshot. */
+    for (int i = 0; i < ss->frozen_size; i++) {
+        if (ss->frozen[i].key) sdsfree(ss->frozen[i].key);
+        ss->frozen[i].key = NULL;
+    }
+    /* Move the live entries into the snapshot, relinquishing ownership. */
+    for (int i = 0; i < ss->size; i++) {
+        ss->frozen[i] = ss->entries[i];
+        ss->entries[i].key = NULL;
+    }
+    ss->frozen_size = ss->size;
+    ss->size = 0;
+}
 
-    lambda = HOTKEY_LN2 / (double)server.hotkey_half_life_seconds;
-    f = exp(-lambda * ((double)dt / 1e6));
-    for (i = 0; i < s->size; i++) {
-        if (!s->keys[i]) continue;
-        s->counters[i] *= f;
-        s->decrements[i] *= f;
-        if (s->counters[i] - s->decrements[i] < HOTKEY_MIN_COUNT) {
-            sdsfree(s->keys[i]);
-            s->keys[i] = NULL;
+/* Find (key, dbid) index in the live summary by linear scan. -1 if not found. */
+static int hotkeySSFind(hotkeySS *ss, const char *k, size_t klen, int dbid) {
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key &&
+            ss->entries[i].dbid == dbid &&
+            ss->entries[i].klen == klen &&
+            memcmp(ss->entries[i].key, k, klen) == 0) {
+            return i;
         }
     }
-    s->last_decay_us = now_us;
+    return -1;
 }
 
-/* Add a key observation to the Misra-Gries summary.
- *
- * The summary is first decayed to `now_us`, then the observation is applied:
- * 1. Key already tracked: increment its counter by 1.
- * 2. Empty slot available: insert new entry with counter 1.
- * 3. No empty slot: increment decrements for all by 1, evict any whose
- *    effective count (counter - decrement) drops to zero. */
-static void hotkeyMGSummaryAdd(hotkeyMGSummary *s, robj *key, int dbid, int slot) {
-    const char *k;
-    uint32_t klen;
-    int i, empty_idx;
-    uint64_t now_us;
+/* Find the index of the live entry with the smallest count by linear scan. */
+static int hotkeySSMinIdx(hotkeySS *ss) {
+    int min_idx = 0;
+    uint64_t min_count = ss->entries[0].count;
+    for (int i = 1; i < ss->size; i++) {
+        if (ss->entries[i].count < min_count) {
+            min_count = ss->entries[i].count;
+            min_idx = i;
+        }
+    }
+    return min_idx;
+}
 
-    if (!s || !key || !objectGetVal(key)) return;
-
-    now_us = getMonotonicUs();
-    hotkeyDecayToNow(s, now_us);
-
-    s->total++;
-    k = objectGetVal(key);
-    klen = (uint32_t)sdslen(objectGetVal(key));
+/* Add a single observation of `key` to the live summary. */
+static void hotkeySSAdd(hotkeySS *ss, robj *key, int dbid, int slot) {
+    if (!ss || !key || !objectGetVal(key)) return;
+    sds k = objectGetVal(key);
+    size_t klen = sdslen(k);
 
     /* Prefetch only keys that pass the fast-reject (matching length + db)
      * so we don't waste cache lines on entries we'll skip. */
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i] && s->key_lens[i] == klen && s->dbs[i] == dbid)
-            valkey_prefetch(s->keys[i]);
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key && ss->entries[i].klen == klen && ss->entries[i].dbid == dbid)
+            valkey_prefetch(ss->entries[i].key);
     }
 
-    /* Case 1: key already tracked — increment its access counter.
-     * Uses cached key_lens for fast-reject to avoid unnecessary memcmp. */
-    empty_idx = -1;
-    for (i = 0; i < s->size; i++) {
-        if (!s->keys[i]) {
-            if (empty_idx == -1) empty_idx = i;
-            continue;
-        }
-        /* Fast-reject: check cached length and db before memcmp. */
-        if (s->key_lens[i] != klen || s->dbs[i] != dbid) continue;
-        if (memcmp(s->keys[i], k, klen) == 0) {
-            s->counters[i] += 1.0;
-            return;
-        }
-    }
-
-    /* Case 2: empty slot available. */
-    if (s->size < s->max_keys) {
-        s->keys[s->size] = sdsnewlen(k, klen);
-        s->key_lens[s->size] = klen;
-        s->counters[s->size] = 1.0;
-        s->decrements[s->size] = 0.0;
-        s->dbs[s->size] = dbid;
-        s->slots[s->size] = slot;
-        s->size++;
-        return;
-    }
-    if (empty_idx != -1) {
-        s->keys[empty_idx] = sdsnewlen(k, klen);
-        s->key_lens[empty_idx] = klen;
-        s->counters[empty_idx] = 1.0;
-        s->decrements[empty_idx] = 0.0;
-        s->dbs[empty_idx] = dbid;
-        s->slots[empty_idx] = slot;
+    /* Case 1: key already tracked — increment its count. */
+    int idx = hotkeySSFind(ss, k, klen, dbid);
+    if (idx >= 0) {
+        ss->entries[idx].count += 1;
+        ss->entries[idx].slot = slot;
         return;
     }
 
-    /* Case 3: no empty slot — increment decrements, evict zeros. */
-    for (i = 0; i < s->size; i++) {
-        s->decrements[i] += 1.0;
-        if (s->counters[i] - s->decrements[i] <= 0.0) {
-            sdsfree(s->keys[i]);
-            s->keys[i] = NULL;
-        }
+    /* Case 2: room available — append with count=1, error=0. */
+    if (ss->size < ss->capacity) {
+        idx = ss->size;
+        ss->entries[idx].key = sdsnewlen(k, klen);
+        ss->entries[idx].klen = klen;
+        ss->entries[idx].count = 1;
+        ss->entries[idx].error = 0;
+        ss->entries[idx].dbid = dbid;
+        ss->entries[idx].slot = slot;
+        ss->size++;
+        return;
     }
+
+    /* Case 3: full — replace the entry with the smallest count. The new
+     * entry inherits the evicted count + 1; `error` records the maximum
+     * possible overestimate vs. true count. */
+    int min_idx = hotkeySSMinIdx(ss);
+    uint64_t min_count = ss->entries[min_idx].count;
+    sdsfree(ss->entries[min_idx].key);
+    ss->entries[min_idx].key = sdsnewlen(k, klen);
+    ss->entries[min_idx].klen = klen;
+    ss->entries[min_idx].count = min_count + 1;
+    ss->entries[min_idx].error = min_count;
+    ss->entries[min_idx].dbid = dbid;
+    ss->entries[min_idx].slot = slot;
 }
 
 /* ===========================================================================
  * Hotkey manager lifecycle
  * ==========================================================================*/
 
-hotkeyManager *hotkeyManagerInit(int max_keys) {
+hotkeyManager *hotkeyManagerInit(int top_k) {
     hotkeyManager *m = zcalloc(sizeof(hotkeyManager));
-    m->read_summary = hotkeyMGSummaryNew(max_keys);
-    m->write_summary = hotkeyMGSummaryNew(max_keys);
+    m->read_ss = hotkeySSNew(top_k);
+    m->write_ss = hotkeySSNew(top_k);
+    m->window_start_us = getMonotonicUs();
     return m;
 }
 
 void hotkeyManagerFree(hotkeyManager *m) {
     if (!m) return;
-    if (m->read_summary) hotkeyMGSummaryFree(m->read_summary);
-    if (m->write_summary) hotkeyMGSummaryFree(m->write_summary);
+    if (m->read_ss) hotkeySSFree(m->read_ss);
+    if (m->write_ss) hotkeySSFree(m->write_ss);
     zfree(m);
 }
 
 void hotkeyManagerReset(hotkeyManager *m) {
     if (!m) return;
-    if (m->read_summary) hotkeyMGSummaryReset(m->read_summary);
-    if (m->write_summary) hotkeyMGSummaryReset(m->write_summary);
+    if (m->read_ss) hotkeySSReset(m->read_ss);
+    if (m->write_ss) hotkeySSReset(m->write_ss);
+    m->window_start_us = getMonotonicUs();
+}
+
+/* Rotate the window(s) that have fully elapsed since `window_start_us`.
+ *
+ * Driven by real elapsed time, so it is immune to cron jitter / slow commands.
+ * If several windows elapsed since the last observe/query (an idle gap), each
+ * boundary is rotated: the first freezes whatever the live window held, and the
+ * rest freeze an empty window — so a stale snapshot never lingers past one idle
+ * window. Called lazily on every observe and on HOTKEYS GET. */
+static void hotkeyManagerRotateIfDue(hotkeyManager *m, uint64_t now_us) {
+    uint64_t window_us, elapsed, windows;
+    if (!m || server.hotkey_window_seconds <= 0) return;
+    if (now_us <= m->window_start_us) return; /* monotonic guard */
+    window_us = (uint64_t)server.hotkey_window_seconds * 1000000ULL;
+    elapsed = now_us - m->window_start_us;
+    if (elapsed < window_us) return; /* current window still open */
+    windows = elapsed / window_us;   /* full windows elapsed */
+
+    /* Freezing the live window, then (only if at least two windows elapsed)
+     * freezing the now-empty window, reaches exactly the same state as
+     * rotating `windows` times: any rotation past the second is a no-op on an
+     * already-empty summary. Capping at two keeps this O(K) instead of
+     * O(elapsed / window) after a long idle gap. */
+    hotkeySSRotate(m->read_ss);
+    hotkeySSRotate(m->write_ss);
+    if (windows >= 2) {
+        hotkeySSRotate(m->read_ss);
+        hotkeySSRotate(m->write_ss);
+    }
+    m->window_start_us += windows * window_us;
+}
+
+void hotkeyPurgeAll(void) {
+    hotkeyManagerReset(server.hotkey_manager);
+}
+
+/* Drop every entry on `slot` (from both the live and frozen arrays) and
+ * compact, so a removed slot's keys disappear from reports immediately and do
+ * not reappear when the window rotates. */
+static void hotkeySSInvalidateSlot(hotkeySS *ss, int slot) {
+    if (!ss) return;
+    int w = 0;
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key && ss->entries[i].slot == slot) {
+            sdsfree(ss->entries[i].key);
+            ss->entries[i].key = NULL;
+            continue;
+        }
+        if (w != i) ss->entries[w] = ss->entries[i];
+        w++;
+    }
+    ss->size = w;
+    w = 0;
+    for (int i = 0; i < ss->frozen_size; i++) {
+        if (ss->frozen[i].key && ss->frozen[i].slot == slot) {
+            sdsfree(ss->frozen[i].key);
+            ss->frozen[i].key = NULL;
+            continue;
+        }
+        if (w != i) ss->frozen[w] = ss->frozen[i];
+        w++;
+    }
+    ss->frozen_size = w;
+}
+
+/* Drop every entry in database `dbid` (from both the live and frozen arrays). */
+static void hotkeySSInvalidateDb(hotkeySS *ss, int dbid) {
+    if (!ss) return;
+    int w = 0;
+    for (int i = 0; i < ss->size; i++) {
+        if (ss->entries[i].key && ss->entries[i].dbid == dbid) {
+            sdsfree(ss->entries[i].key);
+            ss->entries[i].key = NULL;
+            continue;
+        }
+        if (w != i) ss->entries[w] = ss->entries[i];
+        w++;
+    }
+    ss->size = w;
+    w = 0;
+    for (int i = 0; i < ss->frozen_size; i++) {
+        if (ss->frozen[i].key && ss->frozen[i].dbid == dbid) {
+            sdsfree(ss->frozen[i].key);
+            ss->frozen[i].key = NULL;
+            continue;
+        }
+        if (w != i) ss->frozen[w] = ss->frozen[i];
+        w++;
+    }
+    ss->frozen_size = w;
+}
+
+void hotkeyPurgeSlot(int slot) {
+    hotkeyManager *m = server.hotkey_manager;
+    if (!m) return;
+    hotkeySSInvalidateSlot(m->read_ss, slot);
+    hotkeySSInvalidateSlot(m->write_ss, slot);
+}
+
+void hotkeyPurgeDb(int dbid) {
+    hotkeyManager *m = server.hotkey_manager;
+    if (!m) return;
+    hotkeySSInvalidateDb(m->read_ss, dbid);
+    hotkeySSInvalidateDb(m->write_ss, dbid);
 }
 
 /* ===========================================================================
- * Per-access detection hooks (called from lookupKey)
+ * Per-access detection hooks
  * ==========================================================================*/
 
 void readHotKeyDetection(robj *key, int slot, int dbid) {
     hotkeyManager *m = server.hotkey_manager;
-
     if (!m || !key) return;
     server.hotkey_runtime_total_sampled++;
-    hotkeyMGSummaryAdd(m->read_summary, key, dbid, slot);
+    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+    hotkeySSAdd(m->read_ss, key, dbid, slot);
 }
 
 void writeHotKeyDetection(robj *key, int slot, int dbid) {
     hotkeyManager *m = server.hotkey_manager;
-
     if (!m || !key) return;
     server.hotkey_runtime_total_sampled++;
-    hotkeyMGSummaryAdd(m->write_summary, key, dbid, slot);
+    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+    hotkeySSAdd(m->write_ss, key, dbid, slot);
 }
-
 
 /* ===========================================================================
  * HOTKEYS commands
  * ==========================================================================*/
 
-/* Entry used for collecting and sorting active MG slots. */
 typedef struct {
     sds key;
     uint64_t qps;
-    int slot;
     int is_read;
     int dbid;
-} hotkeyMGCollected;
+    int slot;
+} hotkeyCollected;
 
-static int hotkeyMGCollectedCmp(const void *a, const void *b) {
-    const hotkeyMGCollected *ea = a;
-    const hotkeyMGCollected *eb = b;
+static int hotkeyCollectedCmpDesc(const void *a, const void *b) {
+    const hotkeyCollected *ea = a;
+    const hotkeyCollected *eb = b;
     if (eb->qps > ea->qps) return 1;
     if (eb->qps < ea->qps) return -1;
     return 0;
 }
 
-/* Recover access rate from a decayed effective count:
- *   qps = effective_count * lambda * (100 / sampling_ratio)
- * where lambda = ln2 / half_life. A key arriving at a steady sampled rate r
- * settles at effective_count = r/lambda, so this returns the true rate. */
-static uint64_t hotkeyEstimateQPS(double effective_count) {
-    double lambda, scale;
-
-    if (server.hotkey_sampling_ratio <= 0 || server.hotkey_half_life_seconds <= 0) return 0;
-    if (effective_count <= 0.0) return 0;
-    lambda = HOTKEY_LN2 / (double)server.hotkey_half_life_seconds;
-    scale = 100.0 / (double)server.hotkey_sampling_ratio;
-    return (uint64_t)(effective_count * lambda * scale + 0.5);
+/* Recover the access rate from a frozen Space-Saving entry using the midpoint
+ * of the [count-error, count] band over the completed window:
+ *   qps = (count - error/2) * (100 / sampling_ratio) / window_seconds
+ * Computed with integer arithmetic (the *2 keeps the error/2 exact). */
+static uint64_t hotkeyEstimateQPS(uint64_t count, uint64_t error) {
+    if (server.hotkey_sampling_ratio <= 0 || server.hotkey_window_seconds <= 0) return 0;
+    /* midpoint*2 = 2*count - error (error <= count, so this is >= count >= 0). */
+    uint64_t num = (2 * count - error) * 100;
+    uint64_t den = 2ULL * (uint64_t)server.hotkey_sampling_ratio * (uint64_t)server.hotkey_window_seconds;
+    if (den == 0) return 0;
+    return (num + den / 2) / den; /* rounded to nearest */
 }
 
-static int hotkeyCountActive(hotkeyMGSummary *s) {
-    int count = 0, i;
-    if (!s) return 0;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i]) count++;
-    }
-    return count;
-}
-
-static int hotkeyCollectEntries(hotkeyMGSummary *s, hotkeyMGCollected *arr, int n, int is_read) {
-    int i;
-    if (!s) return n;
-    for (i = 0; i < s->size; i++) {
-        if (!s->keys[i]) continue;
-        arr[n].key = s->keys[i];
-        arr[n].qps = hotkeyEstimateQPS(s->counters[i] - s->decrements[i]);
-        arr[n].slot = s->slots[i];
+/* Collect the frozen (last completed window) entries of a summary. */
+static int hotkeyCollectFromSS(hotkeySS *ss, hotkeyCollected *arr, int n, int is_read) {
+    if (!ss) return n;
+    for (int j = 0; j < ss->frozen_size; j++) {
+        if (!ss->frozen[j].key) continue;
+        arr[n].key = ss->frozen[j].key;
+        arr[n].qps = hotkeyEstimateQPS(ss->frozen[j].count, ss->frozen[j].error);
         arr[n].is_read = is_read;
-        arr[n].dbid = s->dbs[i];
+        arr[n].dbid = ss->frozen[j].dbid;
+        arr[n].slot = ss->frozen[j].slot;
         n++;
     }
     return n;
 }
 
 void hotkeysGetCommand(client *c) {
-    int filter_type, i, n, limit;
-    hotkeyManager *m;
-    hotkeyMGCollected *collected;
-    int count;
-
     if (!server.hotkey_enabled) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
-    m = server.hotkey_manager;
+    hotkeyManager *m = server.hotkey_manager;
     if (!m) {
         addReplyArrayLen(c, 0);
         return;
     }
-    if (parseHotkeyFilterArgs(c, 2, &filter_type) == C_ERR) return;
 
-    /* Advance decay so the reported counts reflect the current instant. */
-    {
-        uint64_t now_us = getMonotonicUs();
-        hotkeyDecayToNow(m->read_summary, now_us);
-        hotkeyDecayToNow(m->write_summary, now_us);
+    /* Close any window that has fully elapsed so we report the latest
+     * completed window. */
+    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+
+    int filter_type = -1;
+    int i = 2;
+    while (i < c->argc) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "TYPE") && i + 1 < c->argc) {
+            char *t = objectGetVal(c->argv[i + 1]);
+            if (!strcasecmp(t, "read"))
+                filter_type = 1;
+            else if (!strcasecmp(t, "write"))
+                filter_type = 0;
+            else if (!strcasecmp(t, "all"))
+                filter_type = -1;
+            else {
+                addReplyError(c, "Invalid type. Use 'read', 'write', or 'all'");
+                return;
+            }
+            i += 2;
+        } else {
+            addReplyError(c, "Syntax error. Usage: HOTKEYS GET [TYPE {read|write|all}]");
+            return;
+        }
     }
 
-    count = 0;
-    if (filter_type == HOTKEY_FILTER_ALL || filter_type == HOTKEY_FILTER_READ)
-        count += hotkeyCountActive(m->read_summary);
-    if (filter_type == HOTKEY_FILTER_ALL || filter_type == HOTKEY_FILTER_WRITE)
-        count += hotkeyCountActive(m->write_summary);
+    int cap = 0;
+    if (filter_type != 0 && m->read_ss) cap += m->read_ss->frozen_size;
+    if (filter_type != 1 && m->write_ss) cap += m->write_ss->frozen_size;
 
-    if (count == 0) {
+    if (cap == 0) {
         addReplyArrayLen(c, 0);
         return;
     }
 
-    collected = zmalloc(count * sizeof(hotkeyMGCollected));
-    n = 0;
-    if (filter_type == HOTKEY_FILTER_ALL || filter_type == HOTKEY_FILTER_READ)
-        n = hotkeyCollectEntries(m->read_summary, collected, n, 1);
-    if (filter_type == HOTKEY_FILTER_ALL || filter_type == HOTKEY_FILTER_WRITE)
-        n = hotkeyCollectEntries(m->write_summary, collected, n, 0);
+    hotkeyCollected *arr = zmalloc(cap * sizeof(hotkeyCollected));
+    int n = 0;
+    if (filter_type != 0) n = hotkeyCollectFromSS(m->read_ss, arr, n, 1);
+    if (filter_type != 1) n = hotkeyCollectFromSS(m->write_ss, arr, n, 0);
 
-    if (n > 0) qsort(collected, n, sizeof(hotkeyMGCollected), hotkeyMGCollectedCmp);
+    if (n == 0) {
+        zfree(arr);
+        addReplyArrayLen(c, 0);
+        return;
+    }
 
-    limit = n < server.hotkey_max_keys ? n : server.hotkey_max_keys;
+    qsort(arr, n, sizeof(hotkeyCollected), hotkeyCollectedCmpDesc);
+
+    int limit = n < server.hotkey_top_k ? n : server.hotkey_top_k;
     addReplyArrayLen(c, limit);
-    for (i = 0; i < limit; i++) {
+    for (int j = 0; j < limit; j++) {
         addReplyArrayLen(c, 10);
         addReplyBulkCString(c, "key");
-        addReplyBulkCBuffer(c, collected[i].key, sdslen(collected[i].key));
+        addReplyBulkCBuffer(c, arr[j].key, sdslen(arr[j].key));
         addReplyBulkCString(c, "type");
-        addReplyBulkCString(c, collected[i].is_read ? "read" : "write");
+        addReplyBulkCString(c, arr[j].is_read ? "read" : "write");
         addReplyBulkCString(c, "db");
-        addReplyLongLong(c, collected[i].dbid);
+        addReplyLongLong(c, arr[j].dbid);
         addReplyBulkCString(c, "slot");
-        addReplyLongLong(c, collected[i].slot);
+        addReplyLongLong(c, arr[j].slot);
         addReplyBulkCString(c, "qps");
-        addReplyLongLong(c, collected[i].qps);
+        addReplyLongLong(c, arr[j].qps);
     }
-    zfree(collected);
+    zfree(arr);
 }
 
 void hotkeysResetCommand(client *c) {
@@ -397,21 +450,17 @@ void hotkeysResetCommand(client *c) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
-    if (server.hotkey_manager) {
+    if (server.hotkey_manager)
         hotkeyManagerReset(server.hotkey_manager);
-    }
     addReply(c, shared.ok);
 }
 
-/* HOTKEYS command dispatcher. */
 void hotkeysCommand(client *c) {
-    char *subcmd;
-
     if (c->argc < 2) {
         addReplyError(c, "Wrong number of arguments for 'HOTKEYS' command");
         return;
     }
-    subcmd = objectGetVal(c->argv[1]);
+    char *subcmd = objectGetVal(c->argv[1]);
     if (!strcasecmp(subcmd, "get"))
         hotkeysGetCommand(c);
     else if (!strcasecmp(subcmd, "reset"))
@@ -428,7 +477,7 @@ int hotKeyEnabledCallback(const char **err) {
     UNUSED(err);
     if (server.hotkey_enabled) {
         if (!server.hotkey_manager)
-            server.hotkey_manager = hotkeyManagerInit(server.hotkey_max_keys);
+            server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
     } else {
         if (server.hotkey_manager) {
             hotkeyManagerFree(server.hotkey_manager);
@@ -438,89 +487,14 @@ int hotKeyEnabledCallback(const char **err) {
     return 1;
 }
 
-int hotKeyMaxKeysCallback(const char **err) {
+int hotKeyTopKCallback(const char **err) {
     UNUSED(err);
     if (!server.hotkey_enabled) return 1;
+    /* Recreate the manager with the new K. */
     if (server.hotkey_manager) {
         hotkeyManagerFree(server.hotkey_manager);
         server.hotkey_manager = NULL;
     }
-    server.hotkey_manager = hotkeyManagerInit(server.hotkey_max_keys);
+    server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
     return 1;
 }
-
-/* ===========================================================================
- * Invalidation (slot purge, flush, key deletion)
- * ==========================================================================*/
-
-/* Invalidate entries matching a specific slot in a summary. */
-static void hotkeyMGSummaryInvalidateSlot(hotkeyMGSummary *s, int slot) {
-    int i;
-    if (!s) return;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i] && s->slots[i] == slot) {
-            sdsfree(s->keys[i]);
-            s->keys[i] = NULL;
-        }
-    }
-}
-
-/* Invalidate a specific key+db combination in a summary. */
-static void hotkeyMGSummaryInvalidateKey(hotkeyMGSummary *s, const char *k, size_t klen, int dbid) {
-    int i;
-    if (!s) return;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i] && s->dbs[i] == dbid &&
-            sdslen(s->keys[i]) == klen &&
-            memcmp(s->keys[i], k, klen) == 0) {
-            sdsfree(s->keys[i]);
-            s->keys[i] = NULL;
-            return;
-        }
-    }
-}
-
-void hotkeyPurgeSlot(int slot) {
-    hotkeyManager *m = server.hotkey_manager;
-    if (!m) return;
-    hotkeyMGSummaryInvalidateSlot(m->read_summary, slot);
-    hotkeyMGSummaryInvalidateSlot(m->write_summary, slot);
-}
-
-void hotkeyPurgeAll(void) {
-    hotkeyManager *m = server.hotkey_manager;
-    if (!m) return;
-    hotkeyMGSummaryReset(m->read_summary);
-    hotkeyMGSummaryReset(m->write_summary);
-}
-
-static void hotkeyMGSummaryInvalidateDb(hotkeyMGSummary *s, int dbid) {
-    int i;
-    if (!s) return;
-    for (i = 0; i < s->size; i++) {
-        if (s->keys[i] && s->dbs[i] == dbid) {
-            sdsfree(s->keys[i]);
-            s->keys[i] = NULL;
-        }
-    }
-}
-
-void hotkeyPurgeDb(int dbid) {
-    hotkeyManager *m = server.hotkey_manager;
-    if (!m) return;
-    hotkeyMGSummaryInvalidateDb(m->read_summary, dbid);
-    hotkeyMGSummaryInvalidateDb(m->write_summary, dbid);
-}
-
-void hotkeyInvalidateKey(robj *key, int dbid) {
-    hotkeyManager *m = server.hotkey_manager;
-    const char *k;
-    size_t klen;
-
-    if (!m || !key || !objectGetVal(key)) return;
-    k = objectGetVal(key);
-    klen = sdslen(objectGetVal(key));
-    hotkeyMGSummaryInvalidateKey(m->read_summary, k, klen, dbid);
-    hotkeyMGSummaryInvalidateKey(m->write_summary, k, klen, dbid);
-}
-

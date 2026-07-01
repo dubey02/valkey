@@ -835,6 +835,7 @@ dictType sdsHashDictType = {
 };
 
 
+
 size_t clientHashtableTypeMetadataSize(void) {
     return sizeof(void *);
 }
@@ -1684,6 +1685,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
             flushAppendOnlyFile(0);
         }
     }
+
 
     /* Clear the paused actions state if needed. */
     updatePausedActions();
@@ -3136,7 +3138,7 @@ void initServer(void) {
 
     /* Initialization hotkey */
     if (server.hotkey_enabled) {
-        server.hotkey_manager = hotkeyManagerInit(server.hotkey_max_keys);
+        server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
     }
 }
 
@@ -6812,14 +6814,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(info, "# Hotkey\r\n");
         info = sdscatprintf(info,
                             "hotkey_enabled:%d\r\n"
-                            "hotkey_max_keys:%d\r\n"
                             "hotkey_sampling_ratio:%d\r\n"
-                            "hotkey_half_life_seconds:%d\r\n"
+                            "hotkey_window_seconds:%d\r\n"
+                            "hotkey_top_k:%d\r\n"
                             "hotkey_runtime_total_sampled:%llu\r\n",
                             server.hotkey_enabled,
-                            server.hotkey_max_keys,
                             server.hotkey_sampling_ratio,
-                            server.hotkey_half_life_seconds,
+                            server.hotkey_window_seconds,
+                            server.hotkey_top_k,
                             server.hotkey_runtime_total_sampled);
     }
 
