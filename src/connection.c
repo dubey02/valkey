@@ -168,3 +168,19 @@ sds getListensInfoString(sds info) {
 
     return info;
 }
+
+void connSetPriority(connection *conn, int priority) {
+    if (!conn) return;
+    /* Always record connection priority metadata even if the socket fd is not yet connected (-1).
+     * Subsequent transport handlers (TCP/TLS) inspect conn->priority upon fd creation. */
+    conn->priority = priority;
+    if (conn->fd != -1 && server.el) {
+        int ae_pri = (priority > CONN_PRIORITY_NORMAL) ? AE_PRIORITY_HIGH : AE_PRIORITY_NORMAL;
+        aeSetFileEventPriority(server.el, conn->fd, ae_pri);
+    }
+}
+
+
+int connGetPriority(connection *conn) {
+    return conn ? conn->priority : CONN_PRIORITY_NORMAL;
+}

@@ -825,6 +825,10 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->state = SLOT_IMPORT_WAIT_ACK;
     job->client = c;
     job->client->slot_migration_job = job;
+    if (c && c->conn) {
+        /* Upgrade connection to high priority */
+        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+    }
 
     /* We treat slot imports like primaries. Primaries are expected to have a
      * dedicated query buffer and allocated replication data.
@@ -1321,6 +1325,8 @@ int connectSlotExportJob(slotMigrationJob *job) {
               port);
 
     job->conn = connCreate(connTypeOfReplication());
+    /* Upgrade connection to high priority */
+    connSetPriority(job->conn, CONN_PRIORITY_HIGH);
     if (connConnect(job->conn, n->ip, port, server.bind_source_addr,
                     0, slotExportConnectHandler) == C_ERR) {
         return C_ERR;
@@ -1659,7 +1665,7 @@ int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
 
         serverLog(LL_NOTICE, "Started child process %ld for slot migration %s", (long)childpid, job->description);
         close(slot_migration_pipe_write); /* close write in parent so that it can detect the close on the child. */
-        if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL) == AE_ERR) {
+        if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL, AE_PRIORITY_HIGH) == AE_ERR) {
             serverPanic("Unrecoverable error creating server.slot_migration_pipe_read file event.");
         }
         close(safe_to_exit_pipe);

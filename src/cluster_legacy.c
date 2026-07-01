@@ -1568,6 +1568,7 @@ void clusterInitLast(void) {
     listener->bindaddr_count = server.bindaddr_count;
     listener->port = server.cluster_port ? server.cluster_port : port + CLUSTER_PORT_INCR;
     listener->ct = connTypeOfCluster();
+    listener->priority = CONN_PRIORITY_HIGH;
     if (connListen(listener) == C_ERR) {
         /* Note: the following log text is matched by the test suite. */
         serverLog(LL_WARNING, "Failed listening on port %u (cluster), aborting.", listener->port);
@@ -1902,6 +1903,8 @@ void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
         }
 
         connection *conn = connCreateAccepted(connTypeOfCluster(), cfd, &require_auth);
+        /* Upgrade connection to high priority */
+        connSetPriority(conn, CONN_PRIORITY_HIGH);
 
         /* Make sure connection is not in an error state */
         if (connGetState(conn) != CONN_STATE_ACCEPTING) {
@@ -6173,6 +6176,8 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t now, long 
         (*cluster_conn_attempts)--;
         clusterLink *link = createClusterLink(node);
         link->conn = connCreate(connTypeOfCluster());
+        /* Upgrade connection to high priority */
+        connSetPriority(link->conn, CONN_PRIORITY_HIGH);
         connSetPrivateData(link->conn, link);
         if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr, 0, clusterLinkConnectHandler) ==
             C_ERR) {

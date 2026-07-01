@@ -929,7 +929,8 @@ static int connRdmaSetRwHandler(connection *conn) {
 
     /* IB channel only has POLLIN event */
     if (conn->read_handler || conn->write_handler) {
-        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR) {
+        int ae_pri = (conn->priority > CONN_PRIORITY_NORMAL) ? AE_PRIORITY_HIGH : AE_PRIORITY_NORMAL;
+        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn, ae_pri) == AE_ERR) {
             return C_ERR;
         }
     } else {
@@ -1205,7 +1206,8 @@ static int connRdmaConnect(connection *conn,
 
     cm_id = rdma_conn->cm_id;
     ctx = cm_id->context;
-    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
+    int ae_pri = (conn->priority > CONN_PRIORITY_NORMAL) ? AE_PRIORITY_HIGH : AE_PRIORITY_NORMAL;
+    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn, ae_pri) == AE_ERR) {
         return C_ERR;
     }
 
@@ -1226,7 +1228,8 @@ static int connRdmaBlockingConnect(connection *conn, const char *addr, int port,
 
     cm_id = rdma_conn->cm_id;
     ctx = cm_id->context;
-    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
+    int ae_pri = (conn->priority > CONN_PRIORITY_NORMAL) ? AE_PRIORITY_HIGH : AE_PRIORITY_NORMAL;
+    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn, ae_pri) == AE_ERR) {
         return C_ERR;
     }
 

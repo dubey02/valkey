@@ -1113,6 +1113,10 @@ void syncCommand(client *c) {
 
     /* Wait for any IO pending operation to finish before changing the client state to replica */
     waitForClientIO(c);
+    /* Upgrade connection to high priority */
+    if (c->conn) {
+        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+    }
 
     /* Check if this is a failover request to a replica with the same replid and
      * become a primary if so. */
@@ -1819,7 +1823,7 @@ void rdbPipeWriteHandlerConnRemoved(struct connection *conn) {
     server.rdb_pipe_numconns_writing--;
     /* if there are no more writes for now for this conn, or write error: */
     if (server.rdb_pipe_numconns_writing == 0) {
-        if (aeCreateFileEvent(server.el, server.rdb_pipe_read, AE_READABLE, rdbPipeReadHandler, NULL) == AE_ERR) {
+        if (aeCreateFileEvent(server.el, server.rdb_pipe_read, AE_READABLE, rdbPipeReadHandler, NULL, AE_PRIORITY_HIGH) == AE_ERR) {
             serverPanic("Unrecoverable error creating server.rdb_pipe_read file event.");
         }
     }
@@ -1956,7 +1960,7 @@ void slotMigrationPipeWriteHandler(struct connection *conn) {
     /* Remove the write handler and setup the pipe read handler. */
     connSetWriteHandler(conn, NULL);
     target->repl_data->repl_last_partial_write = 0;
-    if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL) == AE_ERR) {
+    if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL, AE_PRIORITY_HIGH) == AE_ERR) {
         serverPanic("Unrecoverable error creating server.slot_migration_pipe_read file event.");
     }
 }
@@ -4345,6 +4349,8 @@ void syncWithPrimary(connection *conn) {
     if (psync_result == PSYNC_FULLRESYNC_DUAL_CHANNEL) {
         /* Create RDB connection */
         server.repl_rdb_transfer_s = connCreate(connTypeOfReplication());
+        /* Upgrade connection to high priority */
+        connSetPriority(server.repl_rdb_transfer_s, CONN_PRIORITY_HIGH);
         if (connConnect(server.repl_rdb_transfer_s, server.primary_host, server.primary_port, server.bind_source_addr,
                         server.repl_mptcp, dualChannelFullSyncWithPrimary) == C_ERR) {
             dualChannelServerLog(LL_WARNING, "Unable to connect to Primary: %s",
@@ -4395,6 +4401,8 @@ void syncWithPrimary(connection *conn) {
 
 int connectWithPrimary(void) {
     server.repl_transfer_s = connCreate(connTypeOfReplication());
+    /* Upgrade connection to high priority */
+    connSetPriority(server.repl_transfer_s, CONN_PRIORITY_HIGH);
     if (connConnect(server.repl_transfer_s, server.primary_host, server.primary_port, server.bind_source_addr,
                     server.repl_mptcp, syncWithPrimary) == C_ERR) {
         serverLog(LL_WARNING, "Unable to connect to PRIMARY: %s", connGetLastError(server.repl_transfer_s));

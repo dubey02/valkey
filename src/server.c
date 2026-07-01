@@ -2726,9 +2726,8 @@ void checkTcpBacklogSettings(void) {
  * This works atomically for all socket fds */
 int createSocketAcceptHandler(connListener *sfd, aeFileProc *accept_handler) {
     int j;
-
     for (j = 0; j < sfd->count; j++) {
-        if (aeCreateFileEvent(server.el, sfd->fd[j], AE_READABLE, accept_handler, sfd) == AE_ERR) {
+        if (aeCreateFileEvent(server.el, sfd->fd[j], AE_READABLE, accept_handler, sfd, sfd->priority) == AE_ERR) {
             /* Rollback */
             for (j = j - 1; j >= 0; j--) aeDeleteFileEvent(server.el, sfd->fd[j], AE_READABLE);
             return C_ERR;
@@ -2866,6 +2865,13 @@ void resetServerStats(void) {
     server.el_cmd_cnt_max = 0;
     server.stat_active_time = 0;
     server.el_iteration_active = false;
+    if (server.el) {
+        server.el->stats_priority_events_processed_total = 0;
+        server.el->stats_normal_events_processed_total = 0;
+        server.el->stats_normal_events_deferred_total = 0;
+        server.el->stats_normal_events_deferred_cycles_total = 0;
+        server.el->stats_normal_events_deferred_last_reason = "none";
+    }
     lazyfreeResetStats();
 }
 
@@ -3006,6 +3012,7 @@ void initServer(void) {
         serverLog(LL_WARNING, "Failed creating the event loop. Error message: '%s'", strerror(errno));
         exit(1);
     }
+    server.el->normal_events_quota_us = server.event_loop_normal_events_quota_us;
 
     server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
@@ -3097,7 +3104,7 @@ void initServer(void) {
 
     /* Register a readable event for the pipe used to awake the event loop
      * from module threads. */
-    if (aeCreateFileEvent(server.el, server.module_pipe[0], AE_READABLE, modulePipeReadable, NULL) == AE_ERR) {
+    if (aeCreateFileEvent(server.el, server.module_pipe[0], AE_READABLE, modulePipeReadable, NULL, AE_PRIORITY_HIGH) == AE_ERR) {
         serverPanic("Error registering the readable event for the module pipe.");
     }
 
@@ -3205,6 +3212,7 @@ void initListeners(void) {
     int listen_fds = 0;
     for (int j = 0; j < CONN_TYPE_MAX; j++) {
         listener = &server.listeners[j];
+        listener->priority = CONN_PRIORITY_NORMAL;
         if (listener->ct == NULL) continue;
 
         if (connListen(listener) == C_ERR) {
@@ -3212,7 +3220,6 @@ void initListeners(void) {
                       getConnectionTypeName(listener->ct->get_type()));
             exit(1);
         }
-
         if (createSocketAcceptHandler(listener, connAcceptHandler(listener->ct)) != C_OK)
             serverPanic("Unrecoverable error creating %s listener accept handler.", getConnectionTypeName(listener->ct->get_type()));
 
@@ -6564,7 +6571,13 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_duration_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_EL].sum,
                 "eventloop_duration_cmd_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_CMD].sum,
                 "instantaneous_eventloop_cycles_per_sec:%llu\r\n", getInstantaneousMetric(STATS_METRIC_EL_CYCLE),
-                "instantaneous_eventloop_duration_usec:%llu\r\n", getInstantaneousMetric(STATS_METRIC_EL_DURATION)));
+                "instantaneous_eventloop_duration_usec:%llu\r\n", getInstantaneousMetric(STATS_METRIC_EL_DURATION),
+                "event_loop_priority_events_processed_total:%llu\r\n", (unsigned long long)server.el->stats_priority_events_processed_total,
+                "event_loop_normal_events_processed_total:%llu\r\n", (unsigned long long)server.el->stats_normal_events_processed_total,
+                "event_loop_normal_events_deferred_total:%lld\r\n", (long long)server.el->stats_normal_events_deferred_total,
+                "event_loop_normal_events_deferred_cycles_total:%lld\r\n", (long long)server.el->stats_normal_events_deferred_cycles_total,
+                "event_loop_normal_events_deferred_last_reason:%s\r\n", server.el->stats_normal_events_deferred_last_reason,
+                "event_loop_normal_events_quota_us:%lld\r\n", (long long)server.el->normal_events_quota_us));
         info = genValkeyInfoStringACLStats(info);
     }
 

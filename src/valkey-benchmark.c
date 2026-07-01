@@ -241,7 +241,7 @@ typedef struct serverConfig {
  * Non-RDMA: same as aeCreateFileEvent. Read-side wakeups when libvalkey drains the CQ on
  * the write path require libvalkey to notify the outer poll (valkey-io/libvalkey#301). */
 static inline void createFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData) {
-    aeCreateFileEvent(eventLoop, fd, mask, proc, clientData);
+    aeCreateFileEvent(eventLoop, fd, mask, proc, clientData, AE_PRIORITY_NORMAL);
     if (config.ct == VALKEY_CONN_RDMA && (mask & AE_WRITABLE)) {
         proc(eventLoop, fd, clientData, mask);
     }
@@ -1134,7 +1134,7 @@ static client createClient(char *cmd, int len, int seqlen, client from, int thre
         createFileEvent(el, c->context->fd, AE_WRITABLE, writeHandler, c);
     } else
         /* In idle mode, clients still need to register readHandler for catching errors */
-        aeCreateFileEvent(el, c->context->fd, AE_READABLE, readHandler, c);
+        aeCreateFileEvent(el, c->context->fd, AE_READABLE, readHandler, c, AE_PRIORITY_NORMAL);
 
     listAddNodeTail(config.clients, c);
     atomic_fetch_add_explicit(&config.liveclients, 1, memory_order_relaxed);

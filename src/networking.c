@@ -98,6 +98,8 @@ typedef struct {
     /* Client ip for filtering. If NULL, no filtering is applied. */
     sds ip;
     sds not_ip;
+    /* Client QoS (connection priority) to filter. If set to -1, no QoS filtering is applied. */
+    int qos;
 } clientFilter;
 
 /* Types of payloads in reply buffers (c->buf and c->reply)
@@ -1873,7 +1875,13 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
         connClose(conn);
         return;
     }
-
+    /* If Server is running in Sentinel mode, set the connection priority to high */
+    if (server.sentinel_mode) {
+        connSetPriority(conn, CONN_PRIORITY_HIGH);
+    } else {
+        /* Default priority is normal */
+        connSetPriority(conn, CONN_PRIORITY_NORMAL);
+    }
     /* Create connection and client */
     if ((c = createClient(conn)) == NULL) {
         serverLog(LL_WARNING, "Error registering fd event for the new client connection: %s (addr=%s laddr=%s)",
@@ -4479,7 +4487,8 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
             " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : "",
             " tot-net-in=%U", client->net_input_bytes,
             " tot-net-out=%U", client->net_output_bytes,
-            " tot-cmds=%U", client->commands_processed));
+            " tot-cmds=%U", client->commands_processed,
+            " qos=%s", getClientQoSName(connGetPriority(client->conn))));
     return ret;
 }
 
@@ -4502,7 +4511,8 @@ sds catClientInfoShortString(sds s, client *client, int hide_user_data) {
             " name=%s", hide_user_data ? "*redacted*" : (client->name ? (char *)objectGetVal(client->name) : ""),
             " user=%s", hide_user_data ? "*redacted*" : (client->user ? client->user->name : "(superuser)"),
             " lib-name=%s", client->lib_name ? (char *)objectGetVal(client->lib_name) : "",
-            " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : ""));
+            " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : "",
+            " qos=%s", getClientQoSName(connGetPriority(client->conn))));
     return ret;
 }
 
@@ -4899,6 +4909,14 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
             }
             filter->not_ip = sdsnew(objectGetVal(c->argv[index + 1]));
             index += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[index]), "qos") && moreargs) {
+            int qos = getClientQoSByName(objectGetVal(c->argv[index + 1]));
+            if (qos == -1) {
+                addReplyErrorFormat(c, "Unknown qos '%s'", (char *)objectGetVal(c->argv[index + 1]));
+                return C_ERR;
+            }
+            filter->qos = qos;
+            index += 2;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return C_ERR;
@@ -4977,6 +4995,12 @@ static int clientMatchesFilter(client *client, clientFilter *client_filter) {
     if (client_filter->db_number != -1 && client->db->id != client_filter->db_number) return 0;
     if (client_filter->capa && clientMatchesCapaFilter(client, client_filter->capa) == 0) return 0;
     if (client_filter->ip && clientMatchesIpFilter(client, client_filter->ip) == 0) return 0;
+    if (client_filter->qos != -1) {
+        int pri = connGetPriority(client->conn);
+        if (pri != client_filter->qos) {
+            return 0;
+        }
+    }
 
     /* Check each negative filter condition and return false if the client matches. */
     if (client_filter->not_addr && strcmp(getClientPeerId(client), client_filter->not_addr) == 0) return 0;
@@ -5261,6 +5285,7 @@ void clientListCommand(client *c) {
         filter.not_type = -1;
         filter.db_number = -1;
         filter.not_db_number = -1;
+        filter.qos = -1;
 
         int i = 2;
 
@@ -5324,6 +5349,7 @@ void clientKillCommand(client *c) {
     client_filter.not_type = -1;
     client_filter.db_number = -1;
     client_filter.not_db_number = -1;
+    client_filter.qos = -1;
     client_filter.skipme = 1;
 
     int killed = 0, close_this_client = 0;
@@ -6125,6 +6151,23 @@ char *getClientTypeName(int client_class) {
     case CLIENT_TYPE_SLOT_IMPORT: return "slot-import";
     case CLIENT_TYPE_SLOT_EXPORT: return "slot-export";
     default: return NULL;
+    }
+}
+
+int getClientQoSByName(char *name) {
+    if (!strcasecmp(name, "normal-priority"))
+        return CONN_PRIORITY_NORMAL;
+    else if (!strcasecmp(name, "high-priority"))
+        return CONN_PRIORITY_HIGH;
+    else
+        return -1;
+}
+
+const char *getClientQoSName(int qos) {
+    switch (qos) {
+    case CONN_PRIORITY_NORMAL: return "normal-priority";
+    case CONN_PRIORITY_HIGH: return "high-priority";
+    default: return "normal-priority";
     }
 }
 

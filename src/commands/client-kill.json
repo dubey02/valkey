@@ -227,6 +227,13 @@
                                 "since": "9.0.0"
                             },
                             {
+                                "token": "QOS",
+                                "name": "qos",
+                                "type": "string",
+                                "optional": true,
+                                "since": "10.0.0"
+                            },
+                            {
                                 "token": "NOT-TYPE",
                                 "name": "not-client-type",
                                 "type": "oneof",

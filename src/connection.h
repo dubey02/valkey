@@ -156,6 +156,24 @@ typedef struct ConnectionType {
     int (*connIntegrityChecked)(void); // return 1 if connection type has built-in integrity checks
 } ConnectionType;
 
+/* Connection scheduling priority levels.
+ *
+ * High-priority connections receive preferential treatment across two subsystems:
+ * 1. Event loop (ae): File events are registered with AE_PRIORITY_HIGH, allowing
+ *    them to be processed ahead of normal priority events in the polling loop.
+ * 2. I/O threads: Read and write tasks are dispatched to dedicated high-priority
+ *    queues (io_shared_inbox[CONN_PRIORITY_HIGH] and io_shared_outbox[CONN_PRIORITY_HIGH]),
+ *    reducing queuing latency under load.
+ *
+ * Critical internal communication (e.g., cluster bus messages, slot migration,
+ * and replication streams) uses high priority to prevent control plane
+ * starvation when normal client traffic is saturated. */
+typedef enum {
+    CONN_PRIORITY_NORMAL = 0,
+    CONN_PRIORITY_HIGH,
+    CONN_PRIORITY_COUNT,
+} connPriority;
+
 struct connection {
     ConnectionType *type;
     ConnectionState state;
@@ -168,6 +186,7 @@ struct connection {
     ConnectionCallbackFunc conn_handler;
     ConnectionCallbackFunc write_handler;
     ConnectionCallbackFunc read_handler;
+    int priority; /* connPriority value */
 };
 
 #define CONFIG_BINDADDR_MAX 16
@@ -180,7 +199,8 @@ struct connListener {
     int bindaddr_count;
     int port;
     ConnectionType *ct;
-    void *priv; /* used by connection type specified data */
+    void *priv;   /* used by connection type specified data */
+    int priority; /* connPriority value */
 };
 
 /* The connection module does not deal with listening and accepting sockets,
@@ -265,8 +285,7 @@ static inline int connWritev(connection *conn, const struct iovec *iov, int iovc
  * connGetState() to see if the connection state is still CONN_STATE_CONNECTED.
  */
 static inline int connRead(connection *conn, void *buf, size_t buf_len) {
-    int ret = conn->type->read(conn, buf, buf_len);
-    return ret;
+    return conn->type->read(conn, buf, buf_len);
 }
 
 /* Register a write handler, to be called when the connection is writable.
@@ -500,6 +519,12 @@ static inline aeFileProc *connAcceptHandler(ConnectionType *ct) {
 
 /* Get Listeners information, note that caller should free the non-empty string */
 sds getListensInfoString(sds info);
+
+/* Get or set connection scheduling priority (see connPriority enum).
+ * Updating priority dynamically updates the event loop file event priority
+ * if the socket fd is already active. */
+void connSetPriority(connection *conn, int priority);
+int connGetPriority(connection *conn);
 
 int RedisRegisterConnectionTypeSocket(void);
 int RedisRegisterConnectionTypeUnix(void);

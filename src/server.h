@@ -1994,10 +1994,12 @@ struct valkeyServer {
     int latency_tracking_enabled;              /* 1 if extended latency tracking is enabled, 0 otherwise. */
     double *latency_tracking_info_percentiles; /* Extended latency tracking info output percentile list configuration. */
     int latency_tracking_info_percentiles_len;
-    unsigned int max_new_tls_conns_per_cycle; /* The maximum number of tls connections that will be accepted during each
-                                                 invocation of the event loop. */
-    unsigned int max_new_conns_per_cycle;     /* The maximum number of tcp connections that will be accepted during each
-                                                 invocation of the event loop. */
+    unsigned int max_new_tls_conns_per_cycle;    /* The maximum number of tls connections that will be accepted during each
+                                                    invocation of the event loop. */
+    unsigned int max_new_conns_per_cycle;        /* The maximum number of tcp connections that will be accepted during each
+                                                    invocation of the event loop. */
+    long long event_loop_normal_events_quota_us; /* Time quota for normal events in event loop (us) */
+
     /* AOF persistence */
     int aof_enabled;                    /* AOF configuration */
     int aof_state;                      /* AOF_(ON|OFF|WAIT_REWRITE) */
@@ -3003,6 +3005,8 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
+int getClientQoSByName(char *name);
+const char *getClientQoSName(int qos);
 void flushReplicasOutputBuffers(void);
 void disconnectReplicas(void);
 void evictClients(void);
