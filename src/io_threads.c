@@ -545,7 +545,7 @@ int trySendReadToIOThreads(client *c) {
     c->io_read_state = CLIENT_PENDING_IO;
     connSetPostponeUpdateState(c->conn, 1);
 
-    int qidx = (c->conn && connGetPriority(c->conn) == CONN_PRIORITY_HIGH) ? CONN_PRIORITY_HIGH : CONN_PRIORITY_NORMAL;
+    int qidx = connGetPriority(c->conn);
 
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
         c->read_flags = 0;
@@ -603,7 +603,7 @@ int trySendWriteToIOThreads(client *c) {
     c->io_write_state = CLIENT_PENDING_IO;
     void *job = tagJob(c, JOB_REQ_WRITE_CLIENT);
 
-    int qidx = (c->conn && connGetPriority(c->conn) == CONN_PRIORITY_HIGH) ? CONN_PRIORITY_HIGH : CONN_PRIORITY_NORMAL;
+    int qidx = connGetPriority(c->conn);
 
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], job) == false)) {
         c->io_write_state = CLIENT_IDLE;
@@ -792,7 +792,7 @@ void trySendPollJobToIOThreads(void) {
 
 void sendToMainThread(void *data, int type) {
     client *c = (client *)data;
-    int qidx = (c->conn && connGetPriority(c->conn) == CONN_PRIORITY_HIGH) ? CONN_PRIORITY_HIGH : CONN_PRIORITY_NORMAL;
+    int qidx = connGetPriority(c->conn);
 
     if (unlikely(pending_io_responses[qidx])) {
         flushPendingList(&pending_io_responses[qidx], &io_shared_outbox[qidx], &io_thread_ticket[qidx], 0);

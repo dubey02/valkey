@@ -23,6 +23,7 @@ start_server {tags {"socket-prioritization"}} {
         
         # Create 250 separate client connections to trigger quota check.
         # In TLS mode, calling PING ensures the TLS handshake completes before the server enters sleep.
+        set initial_clients [getInfoProperty [r info clients] connected_clients]
         set clients {}
         for {set i 0} {$i < 250} {incr i} {
             set cl [valkey [srv "host"] [srv "port"] 0 $::tls]
@@ -34,11 +35,18 @@ start_server {tags {"socket-prioritization"}} {
         
         # Open a control client and send DEBUG SLEEP asynchronously to pause the server
         set control_cl [valkey [srv "host"] [srv "port"] 0 $::tls]
+
+        # Polling loop: wait for all 251 client connections to be established on the server before sending SET commands
+        wait_for_condition 100 20 {
+            [getInfoProperty [r info clients] connected_clients] >= $initial_clients + 251
+        } else {
+            fail "Timeout waiting for clients to connect"
+        }
+
+        r config resetstat
+
         $control_cl write "*3\r\n\$5\r\nDEBUG\r\n\$5\r\nSLEEP\r\n\$3\r\n1.0\r\n"
         $control_cl flush
-        
-        # Small sleep in Tcl to ensure the server has entered the sleep state
-        after 50
         
         # Write 1KB payload command to all 250 clients while the server is sleeping.
         # This forces all 250 events to accumulate concurrently in the OS kernel's epoll ready list.
@@ -49,8 +57,12 @@ start_server {tags {"socket-prioritization"}} {
             $cl flush
         }
         
-        # Wait for the server to wake up and process the accumulated events in a single loop iteration
-        after 1100
+        # Polling loop: wait for the server to wake up from sleep and process all 250 accumulated normal events
+        wait_for_condition 200 50 {
+            [getInfoProperty [r info stats] event_loop_normal_events_processed_total] >= 250
+        } else {
+            fail "Timeout waiting for server to process accumulated events"
+        }
         
         # Read response from all of them
         foreach cl $clients {

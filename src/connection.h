@@ -525,6 +525,8 @@ sds getListensInfoString(sds info);
  * if the socket fd is already active. */
 void connSetPriority(connection *conn, int priority);
 int connGetPriority(connection *conn);
+/* Convert connection priority to event priority */
+int connPriorityToAePriority(connection *conn);
 
 int RedisRegisterConnectionTypeSocket(void);
 int RedisRegisterConnectionTypeUnix(void);

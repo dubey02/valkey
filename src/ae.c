@@ -529,9 +529,10 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
             int fd = eventLoop->fired[j].fd;
             aeFileEvent *fe = &eventLoop->events[fd];
             if (fe->mask != AE_NONE && fe->priority == AE_PRIORITY_HIGH) {
-                if (aeProcessEvent(eventLoop, &eventLoop->fired[j])) {
-                    eventLoop->stats_priority_events_processed_total++;
-                    processed++;
+                int processed_now = aeProcessEvent(eventLoop, &eventLoop->fired[j]);
+                if (processed_now) {
+                    eventLoop->stats_priority_events_processed_total += processed_now;
+                    processed += processed_now;
                 }
             }
         }
@@ -559,10 +560,11 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
                 }
                 if (!quota_exceeded) {
                     /* Quota not exceeded - process normal priority events */
-                    if (aeProcessEvent(eventLoop, &eventLoop->fired[j])) {
-                        eventLoop->stats_normal_events_processed_total++;
-                        processed++;
-                        normal_processed++;
+                    int processed_now = aeProcessEvent(eventLoop, &eventLoop->fired[j]);
+                    if (processed_now) {
+                        eventLoop->stats_normal_events_processed_total += processed_now;
+                        processed += processed_now;
+                        normal_processed += processed_now;
                     }
                 } else {
                     /* Quota exceeded - defer remaining normal events */

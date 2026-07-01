@@ -43,6 +43,10 @@
             [
                 "9.0.0",
                 "Added filters NAME, IDLE, FLAGS, LIB-NAME, LIB-VER, DB, CAPA, and IP. And negative filters NOT-ID, NOT-TYPE, NOT-ADDR, NOT-LADDR, NOT-USER, NOT-FLAGS, NOT-NAME, NOT-LIB-NAME, NOT-LIB-VER, NOT-DB, NOT-CAPA, NOT-IP."
+            ],
+            [
+                "10.0.0",
+                "Added `QOS` filter."
             ]
         ],
         "command_flags": [
@@ -229,9 +233,21 @@
                             {
                                 "token": "QOS",
                                 "name": "qos",
-                                "type": "string",
+                                "type": "oneof",
                                 "optional": true,
-                                "since": "10.0.0"
+                                "since": "10.0.0",
+                                "arguments": [
+                                    {
+                                        "name": "normal-priority",
+                                        "type": "pure-token",
+                                        "token": "normal-priority"
+                                    },
+                                    {
+                                        "name": "high-priority",
+                                        "type": "pure-token",
+                                        "token": "high-priority"
+                                    }
+                                ]
                             },
                             {
                                 "token": "NOT-TYPE",

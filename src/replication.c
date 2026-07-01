@@ -1113,10 +1113,6 @@ void syncCommand(client *c) {
 
     /* Wait for any IO pending operation to finish before changing the client state to replica */
     waitForClientIO(c);
-    /* Upgrade connection to high priority */
-    if (c->conn) {
-        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
-    }
 
     /* Check if this is a failover request to a replica with the same replid and
      * become a primary if so. */
@@ -1173,6 +1169,10 @@ void syncCommand(client *c) {
     }
 
     serverLog(LL_NOTICE, "Replica %s asks for synchronization", replicationGetReplicaName(c));
+    /* Upgrade replica connection to high priority */
+    if (c->conn) {
+        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+    }
 
     /* Try a partial resynchronization if this is a PSYNC command.
      * If it fails, we continue with usual full resynchronization, however

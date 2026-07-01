@@ -149,6 +149,38 @@ TEST_F(SocketPrioritizationTest, ConnectionPriorityPropagationToEventLoop) {
     close(sv[1]);
 }
 
+TEST_F(SocketPrioritizationTest, ListenerPriorityPropagationToEventLoop) {
+    int sv[2];
+    int ret = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    ASSERT_EQ(ret, 0);
+
+    connListener listener = {};
+    listener.fd[0] = sv[0];
+    listener.count = 1;
+
+    /* Set listener priority to High */
+    listener.priority = CONN_PRIORITY_HIGH;
+
+    /* Register accept handler (this calls aeCreateFileEvent under the hood) */
+    ret = createSocketAcceptHandler(&listener, [](aeEventLoop *, int, void *, int) {});
+    ASSERT_EQ(ret, C_OK);
+
+    /* Verify that the file event priority in the event loop was set to HIGH */
+    EXPECT_EQ(server.el->events[sv[0]].priority, AE_PRIORITY_HIGH);
+
+    /* Change listener priority back to Normal */
+    listener.priority = CONN_PRIORITY_NORMAL;
+
+    /* Re-register accept handler to trigger update */
+    ret = createSocketAcceptHandler(&listener, [](aeEventLoop *, int, void *, int) {});
+    ASSERT_EQ(ret, C_OK);
+    EXPECT_EQ(server.el->events[sv[0]].priority, AE_PRIORITY_NORMAL);
+
+    aeDeleteFileEvent(server.el, sv[0], AE_READABLE);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 
 TEST_F(SocketPrioritizationTest, NormalEventsQuotaBatching) {
     ASSERT_NE(server.el, nullptr);
