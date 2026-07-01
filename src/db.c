@@ -39,6 +39,25 @@
 #include "expire.h"
 #include "crc16_slottable.h"
 
+/* Lock-free, per-thread Bernoulli sampler for hot-key detection. Advances a
+ * thread-local xorshift PRNG and returns 1 with probability
+ * hotkey_sampling_ratio/100, using only a multiply + compare (no modulo, and no
+ * glibc rand() internal lock) so the sampling gate stays cheap on the access
+ * path that runs for every key lookup. */
+static inline int hotkeySampleHit(void) {
+    static __thread uint64_t s = 0;
+    if (s == 0) {
+        s = (uint64_t)(uintptr_t)&s ^ (uint64_t)server.ustime ^ 0x9E3779B97F4A7C15ULL;
+        s |= 1; /* xorshift64 needs a nonzero state */
+    }
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    uint32_t r = (uint32_t)((s * 0x2545F4914F6CDD1DULL) >> 32);
+    /* r/2^32 < ratio/100  <=>  r*100 < ratio*2^32  (no division). */
+    return (uint64_t)r * 100 < ((uint64_t)server.hotkey_sampling_ratio << 32);
+}
+
 /*-----------------------------------------------------------------------------
  * C-level DB API
  *----------------------------------------------------------------------------*/
@@ -124,7 +143,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
 
     /* If the hot key detection function is enabled and the hot key sampling rate is reached,
      * hot key statistics will be performed. */
-    if (server.hotkey_enabled && (rand() % 100) < server.hotkey_sampling_ratio) {
+    if (server.hotkey_enabled && hotkeySampleHit()) {
         int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
         if (flags & LOOKUP_WRITE) {
             writeHotKeyDetection(key, hotkey_slot, db->id);
@@ -488,7 +507,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
     void **ref = kvstoreHashtableTwoPhasePopFindRef(db->keys, dict_index, objectGetVal(key), &pos);
     if (ref != NULL) {
         /* Treat key deletion/expiry as a write access for hot key detection. */
-        if (server.hotkey_enabled && (rand() % 100) < server.hotkey_sampling_ratio) {
+        if (server.hotkey_enabled && hotkeySampleHit()) {
             int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
             writeHotKeyDetection(key, hotkey_slot, db->id);
         }

@@ -96,74 +96,65 @@ static void hotkeySSRotate(hotkeySS *ss) {
     ss->size = 0;
 }
 
-/* Find (key, dbid) index in the live summary by linear scan. -1 if not found. */
-static int hotkeySSFind(hotkeySS *ss, const char *k, size_t klen, int dbid) {
-    for (int i = 0; i < ss->size; i++) {
-        if (ss->entries[i].key &&
-            ss->entries[i].dbid == dbid &&
-            ss->entries[i].klen == klen &&
-            memcmp(ss->entries[i].key, k, klen) == 0) {
-            return i;
-        }
+/* Cheap 32-bit hash (FNV-1a) used as a fast-reject discriminator before the
+ * full key memcmp, so a length collision alone doesn't force a pointer chase
+ * into the sds allocation. */
+static inline uint32_t hotkeyKeyHash(const char *k, size_t klen) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < klen; i++) {
+        h ^= (unsigned char)k[i];
+        h *= 16777619u;
     }
-    return -1;
+    return h;
 }
 
-/* Find the index of the live entry with the smallest count by linear scan. */
-static int hotkeySSMinIdx(hotkeySS *ss) {
-    int min_idx = 0;
-    uint64_t min_count = ss->entries[0].count;
-    for (int i = 1; i < ss->size; i++) {
-        if (ss->entries[i].count < min_count) {
-            min_count = ss->entries[i].count;
-            min_idx = i;
-        }
-    }
-    return min_idx;
-}
-
-/* Add a single observation of `key` to the live summary. */
+/* Add a single observation of `key` to the live summary in ONE pass: it looks
+ * up an existing entry (fast-rejecting on cached hash/len/db before memcmp)
+ * and, in the same scan, tracks the smallest-count entry for the eviction
+ * path — so there is no separate find/prefetch/min-scan. */
 static void hotkeySSAdd(hotkeySS *ss, robj *key, int dbid, int slot) {
     if (!ss || !key || !objectGetVal(key)) return;
     sds k = objectGetVal(key);
     size_t klen = sdslen(k);
+    uint32_t kh = hotkeyKeyHash(k, klen);
 
-    /* Prefetch only keys that pass the fast-reject (matching length + db)
-     * so we don't waste cache lines on entries we'll skip. */
+    int min_idx = 0;
+    uint64_t min_count = UINT64_MAX;
     for (int i = 0; i < ss->size; i++) {
-        if (ss->entries[i].key && ss->entries[i].klen == klen && ss->entries[i].dbid == dbid)
-            valkey_prefetch(ss->entries[i].key);
-    }
-
-    /* Case 1: key already tracked — increment its count. */
-    int idx = hotkeySSFind(ss, k, klen, dbid);
-    if (idx >= 0) {
-        ss->entries[idx].count += 1;
-        ss->entries[idx].slot = slot;
-        return;
+        hotkeySSEntry *e = &ss->entries[i];
+        /* Case 1: key already tracked — increment its count. */
+        if (e->keyhash == kh && e->klen == klen && e->dbid == dbid &&
+            memcmp(e->key, k, klen) == 0) {
+            e->count += 1;
+            e->slot = slot;
+            return;
+        }
+        if (e->count < min_count) {
+            min_count = e->count;
+            min_idx = i;
+        }
     }
 
     /* Case 2: room available — append with count=1, error=0. */
     if (ss->size < ss->capacity) {
-        idx = ss->size;
+        int idx = ss->size++;
         ss->entries[idx].key = sdsnewlen(k, klen);
         ss->entries[idx].klen = klen;
+        ss->entries[idx].keyhash = kh;
         ss->entries[idx].count = 1;
         ss->entries[idx].error = 0;
         ss->entries[idx].dbid = dbid;
         ss->entries[idx].slot = slot;
-        ss->size++;
         return;
     }
 
-    /* Case 3: full — replace the entry with the smallest count. The new
-     * entry inherits the evicted count + 1; `error` records the maximum
-     * possible overestimate vs. true count. */
-    int min_idx = hotkeySSMinIdx(ss);
-    uint64_t min_count = ss->entries[min_idx].count;
+    /* Case 3: full — replace the smallest-count entry (found in the scan
+     * above). The new entry inherits the evicted count + 1; `error` records the
+     * maximum possible overestimate vs. true count. */
     sdsfree(ss->entries[min_idx].key);
     ss->entries[min_idx].key = sdsnewlen(k, klen);
     ss->entries[min_idx].klen = klen;
+    ss->entries[min_idx].keyhash = kh;
     ss->entries[min_idx].count = min_count + 1;
     ss->entries[min_idx].error = min_count;
     ss->entries[min_idx].dbid = dbid;
@@ -178,7 +169,7 @@ hotkeyManager *hotkeyManagerInit(int top_k) {
     hotkeyManager *m = zcalloc(sizeof(hotkeyManager));
     m->read_ss = hotkeySSNew(top_k);
     m->write_ss = hotkeySSNew(top_k);
-    m->window_start_us = getMonotonicUs();
+    m->window_start_us = (uint64_t)server.ustime;
     return m;
 }
 
@@ -193,7 +184,7 @@ void hotkeyManagerReset(hotkeyManager *m) {
     if (!m) return;
     if (m->read_ss) hotkeySSReset(m->read_ss);
     if (m->write_ss) hotkeySSReset(m->write_ss);
-    m->window_start_us = getMonotonicUs();
+    m->window_start_us = (uint64_t)server.ustime;
 }
 
 /* Rotate the window(s) that have fully elapsed since `window_start_us`.
@@ -308,7 +299,7 @@ void readHotKeyDetection(robj *key, int slot, int dbid) {
     hotkeyManager *m = server.hotkey_manager;
     if (!m || !key) return;
     server.hotkey_runtime_total_sampled++;
-    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+    hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
     hotkeySSAdd(m->read_ss, key, dbid, slot);
 }
 
@@ -316,7 +307,7 @@ void writeHotKeyDetection(robj *key, int slot, int dbid) {
     hotkeyManager *m = server.hotkey_manager;
     if (!m || !key) return;
     server.hotkey_runtime_total_sampled++;
-    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+    hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
     hotkeySSAdd(m->write_ss, key, dbid, slot);
 }
 
@@ -381,7 +372,7 @@ void hotkeysGetCommand(client *c) {
 
     /* Close any window that has fully elapsed so we report the latest
      * completed window. */
-    hotkeyManagerRotateIfDue(m, getMonotonicUs());
+    hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
 
     int filter_type = -1;
     int i = 2;
