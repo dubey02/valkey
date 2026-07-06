@@ -544,7 +544,7 @@ int trySendWriteToIOThreads(client *c) {
     if (!clientHasPendingReplies(c)) return C_ERR;
     /* For simplicity, avoid offloading non-online replicas */
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state != REPLICA_STATE_ONLINE) return C_ERR;
-    /* We can't offload debugged clients as the main-thread may read at the same time. */
+    /* We can't offload debugged clients as the main-thread may read at the same time  */
     if (c->flag.lua_debug) return C_ERR;
     /* Let the main thread handle slot migration writes until the incremental stream is cleared */
     if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
