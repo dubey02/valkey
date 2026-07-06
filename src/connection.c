@@ -171,9 +171,27 @@ sds getListensInfoString(sds info) {
 
 void connSetPriority(connection *conn, int priority) {
     if (!conn) return;
-    /* Always record connection priority metadata even if the socket fd is not yet connected (-1).
-     * Subsequent transport handlers (TCP/TLS) inspect conn->priority upon fd creation. */
+    if (conn->priority == priority) return;
+
+    /* If the file descriptor is already created, update the event loop
+     * where the file descriptor is registered (example: for replicas)
+     * If the file descriptor is not created, update the priority metadata.
+     * Example: Transport-specific read/write handlers (TCP/TLS) will use
+     * this priority when creating the file event*/
+    int old_priority = conn->priority;
     conn->priority = priority;
+    if (conn->fd != -1 && server.el && server.hp_el) {
+        if (priority == CONN_PRIORITY_HIGH && old_priority != CONN_PRIORITY_HIGH) {
+            if (conn->read_handler) {
+                aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
+            }
+            if (conn->write_handler) {
+                aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
+            }
+        } else if (priority != CONN_PRIORITY_HIGH && old_priority == CONN_PRIORITY_HIGH) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE | AE_WRITABLE);
+        }
+    }
 }
 
 int connGetPriority(connection *conn) {

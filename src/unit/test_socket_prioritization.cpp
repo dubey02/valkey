@@ -49,6 +49,20 @@ static void testHighPriorityEventCallback(aeEventLoop *el, int fd, void *privdat
     }
 }
 
+static int g_hp_pipe2_write_fd = -1;
+static int g_normal_cb_count = 0;
+static void testNormalEventCallbackMaskCheck(aeEventLoop *el, int fd, void *privdata, int mask) {
+    testNormalEventCallback(el, fd, privdata, mask);
+    g_normal_cb_count++;
+    /* Sleep > 1000 us on 3rd normal event (j = 2) and trigger 2nd HP pipe so (itr_cnt & 3) == 0 check at j = 4 polls hp_el */
+    if (g_normal_cb_count == 3 && g_hp_pipe2_write_fd != -1) {
+        usleep(1500);
+        char c = 'x';
+        if (write(g_hp_pipe2_write_fd, &c, 1) < 0) {
+        }
+    }
+}
+
 static void testLevelTriggeredCallback(aeEventLoop *el, int fd, void *privdata, int mask) {
     UNUSED(el);
     UNUSED(mask);
@@ -118,9 +132,10 @@ TEST_F(SocketPrioritizationTest, EventLoopDualInitialization) {
 class SocketPrioritizationConnTest : public SocketPrioritizationTest, public ::testing::WithParamInterface<int> {};
 
 TEST_P(SocketPrioritizationConnTest, ConnectionPriorityMetadataAndHelpers) {
-    connection *conn = connCreate(connectionByType(GetParam()));
+    ConnectionType *ct = connectionByType(GetParam());
+    if (ct == NULL) return;
+    connection *conn = connCreate(ct);
     ASSERT_NE(conn, (connection *)NULL);
-    conn->state = CONN_STATE_CONNECTED;
 
     /* Default priority should be normal */
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_NORMAL);
@@ -132,19 +147,21 @@ TEST_P(SocketPrioritizationConnTest, ConnectionPriorityMetadataAndHelpers) {
     connSetPriority(conn, CONN_PRIORITY_NORMAL);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_NORMAL);
 
+    conn->state = CONN_STATE_NONE;
     connClose(conn);
 }
 
 TEST_P(SocketPrioritizationConnTest, DynamicPriorityUpdateOnActiveConnection) {
+    ConnectionType *ct = connectionByType(GetParam());
+    if (ct == NULL) return;
     int fds[2];
     int ret = pipe(fds);
     ASSERT_EQ(ret, 0);
     int read_fd = fds[0];
     int write_fd = fds[1];
 
-    connection *conn = connCreate(connectionByType(GetParam()));
+    connection *conn = connCreate(ct);
     ASSERT_NE(conn, (connection *)NULL);
-    conn->state = CONN_STATE_CONNECTED;
     conn->fd = read_fd;
 
     /* Set a read handler while priority is normal */
@@ -156,21 +173,18 @@ TEST_P(SocketPrioritizationConnTest, DynamicPriorityUpdateOnActiveConnection) {
     EXPECT_EQ(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
     /* Dynamically upgrade connection to high priority */
-    connSetReadHandler(conn, NULL);
     connSetPriority(conn, CONN_PRIORITY_HIGH);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_HIGH);
-    connSetReadHandler(conn, dummyConnectionHandler);
     EXPECT_NE(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
     EXPECT_NE(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
     /* Dynamically downgrade connection back to normal priority */
-    connSetReadHandler(conn, NULL);
     connSetPriority(conn, CONN_PRIORITY_NORMAL);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_NORMAL);
-    connSetReadHandler(conn, dummyConnectionHandler);
     EXPECT_NE(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
     EXPECT_EQ(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
+    conn->state = CONN_STATE_NONE;
     connClose(conn);
     close(write_fd);
 }
@@ -205,9 +219,12 @@ TEST_F(SocketPrioritizationTest, PreemptionOfNormalEventsByHighPriorityLoop) {
 
     /* Write 1 byte to all pipes so they fire */
     char c = 'x';
-    if (write(normal_pipes[0][1], &c, 1) < 0) {}
-    if (write(normal_pipes[1][1], &c, 1) < 0) {}
-    if (write(hp_pipe[1], &c, 1) < 0) {}
+    if (write(normal_pipes[0][1], &c, 1) < 0) {
+    }
+    if (write(normal_pipes[1][1], &c, 1) < 0) {
+    }
+    if (write(hp_pipe[1], &c, 1) < 0) {
+    }
 
     /* Ensure more than HP_EVENTS_POLL_CHECK_EVERY_US (1000 us) has elapsed for hp_event_loop->last_poll_us */
     server.hp_el->last_poll_us = 0;
@@ -250,6 +267,8 @@ static void testHighPriorityWriteCallback(struct connection *conn) {
 }
 
 TEST_P(SocketPrioritizationConnTest, WriteHandlerPriorityPreemption) {
+    ConnectionType *ct = connectionByType(GetParam());
+    if (ct == NULL) return;
     int normal_pipe[2];
     int hp_pipe[2];
     int ret;
@@ -264,7 +283,7 @@ TEST_P(SocketPrioritizationConnTest, WriteHandlerPriorityPreemption) {
     fcntl(hp_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(hp_pipe[1], F_SETFL, O_NONBLOCK);
 
-    connection *hp_conn = connCreate(connectionByType(GetParam()));
+    connection *hp_conn = connCreate(ct);
     ASSERT_NE(hp_conn, (connection *)NULL);
     hp_conn->state = CONN_STATE_CONNECTED;
     hp_conn->fd = hp_pipe[1];
@@ -279,7 +298,8 @@ TEST_P(SocketPrioritizationConnTest, WriteHandlerPriorityPreemption) {
     EXPECT_EQ(ret, C_OK);
 
     char c = 'w';
-    if (write(normal_pipe[1], &c, 1) < 0) {}
+    if (write(normal_pipe[1], &c, 1) < 0) {
+    }
 
     server.hp_el->last_poll_us = 0;
     g_execution_count = 0;
@@ -289,6 +309,7 @@ TEST_P(SocketPrioritizationConnTest, WriteHandlerPriorityPreemption) {
     EXPECT_EQ(g_execution_order[0], 999);
 
     aeDeleteFileEvent(server.el, normal_pipe[0], AE_READABLE);
+    hp_conn->state = CONN_STATE_NONE;
     connClose(hp_conn);
     close(normal_pipe[0]);
     close(normal_pipe[1]);
@@ -299,6 +320,7 @@ TEST_F(SocketPrioritizationTest, MultiIterationPreemptionCheckMask) {
     /* Verify that PROCESS_HP_EVENTS_IF_NEEDED checks hp_el on iterations where (itr_cnt & 3) == 0 */
     int normal_pipes[5][2];
     int hp_pipe[2];
+    int hp_pipe2[2];
     int i, ret;
 
     for (i = 0; i < 5; i++) {
@@ -312,27 +334,47 @@ TEST_F(SocketPrioritizationTest, MultiIterationPreemptionCheckMask) {
     fcntl(hp_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(hp_pipe[1], F_SETFL, O_NONBLOCK);
 
+    ret = pipe(hp_pipe2);
+    ASSERT_EQ(ret, 0);
+    fcntl(hp_pipe2[0], F_SETFL, O_NONBLOCK);
+    fcntl(hp_pipe2[1], F_SETFL, O_NONBLOCK);
+
     for (i = 0; i < 5; i++) {
-        ret = aeCreateFileEvent(server.el, normal_pipes[i][0], AE_READABLE, testNormalEventCallback, NULL);
+        ret = aeCreateFileEvent(server.el, normal_pipes[i][0], AE_READABLE, testNormalEventCallbackMaskCheck, NULL);
         EXPECT_EQ(ret, AE_OK);
     }
     ret = aeCreateFileEvent(server.hp_el, hp_pipe[0], AE_READABLE, testHighPriorityEventCallback, NULL);
     EXPECT_EQ(ret, AE_OK);
+    ret = aeCreateFileEvent(server.hp_el, hp_pipe2[0], AE_READABLE, testHighPriorityEventCallback, NULL);
+    EXPECT_EQ(ret, AE_OK);
 
     char c = 'z';
     for (i = 0; i < 5; i++) {
-        if (write(normal_pipes[i][1], &c, 1) < 0) {}
+        if (write(normal_pipes[i][1], &c, 1) < 0) {
+        }
     }
-    if (write(hp_pipe[1], &c, 1) < 0) {}
+    if (write(hp_pipe[1], &c, 1) < 0) {
+    }
 
+    g_hp_pipe2_write_fd = hp_pipe2[1];
+    g_normal_cb_count = 0;
     server.hp_el->last_poll_us = 0;
     g_execution_count = 0;
 
     aeProcessEvents(server.el, AE_FILE_EVENTS | AE_DONT_WAIT);
 
-    ASSERT_GE(g_execution_count, 1);
-    /* At iteration 0, hp_event_loop preempted */
+    ASSERT_EQ(g_execution_count, 7);
+    /* At iteration 0 (j = 0), hp_event_loop preempted */
     EXPECT_EQ(g_execution_order[0], 999);
+    EXPECT_NE(g_execution_order[1], 999);
+    EXPECT_NE(g_execution_order[2], 999);
+    EXPECT_NE(g_execution_order[3], 999);
+    EXPECT_NE(g_execution_order[4], 999);
+    /* At iteration 4 ((j & 3) == 0 after >1000us elapsed), hp_event_loop is checked and serviced again on later masked iteration */
+    EXPECT_EQ(g_execution_order[5], 999);
+    EXPECT_NE(g_execution_order[6], 999);
+
+    g_hp_pipe2_write_fd = -1;
 
     for (i = 0; i < 5; i++) {
         aeDeleteFileEvent(server.el, normal_pipes[i][0], AE_READABLE);
@@ -342,6 +384,9 @@ TEST_F(SocketPrioritizationTest, MultiIterationPreemptionCheckMask) {
     aeDeleteFileEvent(server.hp_el, hp_pipe[0], AE_READABLE);
     close(hp_pipe[0]);
     close(hp_pipe[1]);
+    aeDeleteFileEvent(server.hp_el, hp_pipe2[0], AE_READABLE);
+    close(hp_pipe2[0]);
+    close(hp_pipe2[1]);
 }
 
 TEST_F(SocketPrioritizationTest, LevelTriggeredEventsFairnessAndOrdering) {
@@ -363,7 +408,8 @@ TEST_F(SocketPrioritizationTest, LevelTriggeredEventsFairnessAndOrdering) {
         EXPECT_EQ(ret, AE_OK);
 
         char data[BYTES_PER_FD] = {'a', 'b', 'c', 'd', 'e'};
-        if (write(pipes[i][1], data, BYTES_PER_FD) < 0) {}
+        if (write(pipes[i][1], data, BYTES_PER_FD) < 0) {
+        }
     }
 
     /* Run iterations until all FDs drain their BYTES_PER_FD bytes */
@@ -405,13 +451,15 @@ TEST_F(SocketPrioritizationTest, LevelTriggeredBatchProcessingAndStarvationPreve
         ret = aeCreateFileEvent(server.hp_el, pipes[i][0], AE_READABLE, testLevelTriggeredCallback, &counts[i]);
         EXPECT_EQ(ret, AE_OK);
         char data[3] = {'h', 'e', 'a'};
-        if (write(pipes[i][1], data, 3) < 0) {}
+        if (write(pipes[i][1], data, 3) < 0) {
+        }
     }
     for (i = 14; i <= 19; i++) {
         ret = aeCreateFileEvent(server.hp_el, pipes[i][0], AE_READABLE, testLevelTriggeredCallback, &counts[i]);
         EXPECT_EQ(ret, AE_OK);
         char data[5] = {'t', 'a', 'i', 'l', 's'};
-        if (write(pipes[i][1], data, 5) < 0) {}
+        if (write(pipes[i][1], data, 5) < 0) {
+        }
     }
 
     /* Process batch 1: Head and Tail FDs each fire once (reading 1 byte due to level trigger) */
@@ -424,7 +472,8 @@ TEST_F(SocketPrioritizationTest, LevelTriggeredBatchProcessingAndStarvationPreve
         ret = aeCreateFileEvent(server.hp_el, pipes[i][0], AE_READABLE, testLevelTriggeredCallback, &counts[i]);
         EXPECT_EQ(ret, AE_OK);
         char data[3] = {'m', 'i', 'd'};
-        if (write(pipes[i][1], data, 3) < 0) {}
+        if (write(pipes[i][1], data, 3) < 0) {
+        }
     }
 
     /* Process remaining batches until all buffers across all groups are completely drained */
@@ -452,5 +501,4 @@ TEST_F(SocketPrioritizationTest, LevelTriggeredBatchProcessingAndStarvationPreve
 INSTANTIATE_TEST_SUITE_P(
     ConnTypes,
     SocketPrioritizationConnTest,
-    ::testing::Values(CONN_TYPE_SOCKET, CONN_TYPE_TLS)
-);
+    ::testing::Values(CONN_TYPE_SOCKET, CONN_TYPE_TLS));

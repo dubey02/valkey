@@ -9,9 +9,7 @@ start_cluster 3 6 {tags {socket-prioritization external:skip cluster}} {
         assert_match "*qos=prioritized*" $high_clients
 
         set normal_cl [valkey 127.0.0.1 [srv 0 port] 0 $::tls]
-        $normal_cl write "*3\r\n\$6\r\nCLIENT\r\n\$7\r\nSETNAME\r\n\$11\r\nclusternorm\r\n"
-        $normal_cl flush
-        assert_equal "OK" [$normal_cl read]
+        $normal_cl client setname clusternorm
 
         assert_match "*name=clusternorm*qos=normal*" [R 0 client list qos normal name clusternorm]
         assert_equal "" [R 0 client list qos prioritized name clusternorm]
@@ -22,7 +20,7 @@ start_cluster 3 6 {tags {socket-prioritization external:skip cluster}} {
         wait_for_cluster_state ok
 
         set load_clients {}
-        foreach idx {0 3 6} {
+        foreach idx {0 1 2} {
             set port [srv [expr -1*$idx] port]
             for {set c 0} {$c < 3} {incr c} {
                 lappend load_clients [valkey 127.0.0.1 $port 0 $::tls]
@@ -40,6 +38,17 @@ start_cluster 3 6 {tags {socket-prioritization external:skip cluster}} {
                     incr total_ops 1
                 }
             }
+        }
+
+        assert {$total_ops > 0}
+
+        wait_for_condition 100 50 {
+            [R 0 dbsize] + [R 1 dbsize] + [R 2 dbsize] == 1 &&
+            [R 3 dbsize] == [R 0 dbsize] && [R 6 dbsize] == [R 0 dbsize] &&
+            [R 4 dbsize] == [R 1 dbsize] && [R 7 dbsize] == [R 1 dbsize] &&
+            [R 5 dbsize] == [R 2 dbsize] && [R 8 dbsize] == [R 2 dbsize]
+        } else {
+            fail "Replicas failed to complete sync during pipelined load"
         }
 
         foreach cl $load_clients { catch { $cl close } }

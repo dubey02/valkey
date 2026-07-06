@@ -156,22 +156,14 @@ typedef struct ConnectionType {
     int (*connIntegrityChecked)(void); // return 1 if connection type has built-in integrity checks
 } ConnectionType;
 
-/* Connection scheduling priority levels.
- *
- * High-priority connections receive preferential treatment across two subsystems:
- * 1. Event loop (ae): File events are registered with AE_PRIORITY_HIGH, allowing
- *    them to be processed ahead of normal priority events in the polling loop.
- * 2. I/O threads: Read and write tasks are dispatched to dedicated high-priority
- *    queues (io_shared_inbox[CONN_PRIORITY_HIGH] and io_shared_outbox[CONN_PRIORITY_HIGH]),
- *    reducing queuing latency under load.
- *
- * Critical internal communication (e.g., cluster bus messages, slot migration,
- * and replication streams) uses high priority to prevent control plane
- * starvation when normal client traffic is saturated. */
+/* Socket prioritization levels */
 typedef enum {
+    /* Normal priority connections - used for normal client connections */
     CONN_PRIORITY_NORMAL = 0,
-    CONN_PRIORITY_HIGH,
-    CONN_PRIORITY_COUNT,
+
+    /* High priority connections - used for critical internal communication such as
+     * cluster bus messages, slot migration, and replication streams */
+    CONN_PRIORITY_HIGH
 } connPriority;
 
 struct connection {
