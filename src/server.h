@@ -1756,7 +1756,8 @@ struct valkeyServer {
     hashtable *commands;                              /* Command table */
     hashtable *orig_commands;                         /* Command table before command renaming. */
     sds command_response_cache[RESP_CACHE_INDEX_MAX]; /* Cached COMMAND response: [0]=RESP2, [1]=RESP3 */
-    aeEventLoop *el;
+    aeEventLoop *el;                                  /* Main event loop */
+    aeEventLoop *hp_el;                               /* High-priority event loop */
     _Atomic(AeIoState) io_poll_state;    /* Indicates the state of the IO polling. */
     int io_ae_fired_events;              /* Number of poll events received by the IO thread. */
     rax *errors;                         /* Errors table */
@@ -1994,12 +1995,10 @@ struct valkeyServer {
     int latency_tracking_enabled;              /* 1 if extended latency tracking is enabled, 0 otherwise. */
     double *latency_tracking_info_percentiles; /* Extended latency tracking info output percentile list configuration. */
     int latency_tracking_info_percentiles_len;
-    unsigned int max_new_tls_conns_per_cycle;    /* The maximum number of tls connections that will be accepted during each
+    unsigned int max_new_tls_conns_per_cycle; /* The maximum number of tls connections that will be accepted during each
                                                     invocation of the event loop. */
-    unsigned int max_new_conns_per_cycle;        /* The maximum number of tcp connections that will be accepted during each
+    unsigned int max_new_conns_per_cycle;     /* The maximum number of tcp connections that will be accepted during each
                                                     invocation of the event loop. */
-    long long event_loop_normal_events_quota_us; /* Time quota for normal events in event loop (us) */
-
     /* AOF persistence */
     int aof_enabled;                    /* AOF configuration */
     int aof_state;                      /* AOF_(ON|OFF|WAIT_REWRITE) */

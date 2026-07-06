@@ -199,8 +199,7 @@ struct connListener {
     int bindaddr_count;
     int port;
     ConnectionType *ct;
-    void *priv;   /* used by connection type specified data */
-    int priority; /* connPriority value */
+    void *priv; /* used by connection type specified data */
 };
 
 /* The connection module does not deal with listening and accepting sockets,
@@ -520,13 +519,9 @@ static inline aeFileProc *connAcceptHandler(ConnectionType *ct) {
 /* Get Listeners information, note that caller should free the non-empty string */
 sds getListensInfoString(sds info);
 
-/* Get or set connection scheduling priority (see connPriority enum).
- * Updating priority dynamically updates the event loop file event priority
- * if the socket fd is already active. */
+/* Get or set connection scheduling priority (see connPriority enum). */
 void connSetPriority(connection *conn, int priority);
 int connGetPriority(connection *conn);
-/* Convert connection priority to event priority */
-int connPriorityToAePriority(connection *conn);
 
 int RedisRegisterConnectionTypeSocket(void);
 int RedisRegisterConnectionTypeUnix(void);

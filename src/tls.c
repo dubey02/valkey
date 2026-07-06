@@ -1199,14 +1199,26 @@ static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update
 
 static void registerSSLEvent(tls_connection *conn) {
     int mask = aeGetFileEvents(server.el, conn->c.fd);
-    int ae_pri = connPriorityToAePriority(&conn->c);
+    int conn_pri = connGetPriority(&conn->c);
 
     if (conn->flags & TLS_CONN_FLAG_WRITE_WANT_READ) {
-        if (mask & AE_WRITABLE) aeDeleteFileEvent(server.el, conn->c.fd, AE_WRITABLE);
-        if (!(mask & AE_READABLE)) aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE, tlsEventHandler, conn, ae_pri);
+        if (mask & AE_WRITABLE) {
+            aeDeleteFileEvent(server.el, conn->c.fd, AE_WRITABLE);
+            if (conn_pri == CONN_PRIORITY_HIGH) aeDeleteFileEvent(server.hp_el, conn->c.fd, AE_WRITABLE);
+        }
+        if (!(mask & AE_READABLE)) {
+            aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE, tlsEventHandler, conn);
+            if (conn_pri == CONN_PRIORITY_HIGH) aeCreateFileEvent(server.hp_el, conn->c.fd, AE_READABLE, tlsEventHandler, conn);
+        }
     } else if (conn->flags & TLS_CONN_FLAG_READ_WANT_WRITE) {
-        if (mask & AE_READABLE) aeDeleteFileEvent(server.el, conn->c.fd, AE_READABLE);
-        if (!(mask & AE_WRITABLE)) aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn, ae_pri);
+        if (mask & AE_READABLE) {
+            aeDeleteFileEvent(server.el, conn->c.fd, AE_READABLE);
+            if (conn_pri == CONN_PRIORITY_HIGH) aeDeleteFileEvent(server.hp_el, conn->c.fd, AE_READABLE);
+        }
+        if (!(mask & AE_WRITABLE)) {
+            aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn);
+            if (conn_pri == CONN_PRIORITY_HIGH) aeCreateFileEvent(server.hp_el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn);
+        }
     } else {
         serverAssert(0);
     }
@@ -1251,15 +1263,25 @@ static void updateSSLEvent(tls_connection *conn) {
     int mask = aeGetFileEvents(server.el, conn->c.fd);
     int need_read = conn->c.read_handler || (conn->flags & TLS_CONN_FLAG_WRITE_WANT_READ);
     int need_write = conn->c.write_handler || (conn->flags & TLS_CONN_FLAG_READ_WANT_WRITE);
-    int ae_pri = connPriorityToAePriority(&conn->c);
+    int conn_pri = connGetPriority(&conn->c);
 
-    if (need_read && !(mask & AE_READABLE))
-        aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE, tlsEventHandler, conn, ae_pri);
-    if (!need_read && (mask & AE_READABLE)) aeDeleteFileEvent(server.el, conn->c.fd, AE_READABLE);
+    if (need_read && !(mask & AE_READABLE)) {
+        aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE, tlsEventHandler, conn);
+        if (conn_pri == CONN_PRIORITY_HIGH) aeCreateFileEvent(server.hp_el, conn->c.fd, AE_READABLE, tlsEventHandler, conn);
+    }
+    if (!need_read && (mask & AE_READABLE)) {
+        aeDeleteFileEvent(server.el, conn->c.fd, AE_READABLE);
+        if (conn_pri == CONN_PRIORITY_HIGH) aeDeleteFileEvent(server.hp_el, conn->c.fd, AE_READABLE);
+    }
 
-    if (need_write && !(mask & AE_WRITABLE))
-        aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn, ae_pri);
-    if (!need_write && (mask & AE_WRITABLE)) aeDeleteFileEvent(server.el, conn->c.fd, AE_WRITABLE);
+    if (need_write && !(mask & AE_WRITABLE)) {
+        aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn);
+        if (conn_pri == CONN_PRIORITY_HIGH) aeCreateFileEvent(server.hp_el, conn->c.fd, AE_WRITABLE, tlsEventHandler, conn);
+    }
+    if (!need_write && (mask & AE_WRITABLE)) {
+        aeDeleteFileEvent(server.el, conn->c.fd, AE_WRITABLE);
+        if (conn_pri == CONN_PRIORITY_HIGH) aeDeleteFileEvent(server.hp_el, conn->c.fd, AE_WRITABLE);
+    }
 }
 
 static int TLSHandleAcceptResult(tls_connection *conn, int call_handler_on_error) {

@@ -929,12 +929,19 @@ static int connRdmaSetRwHandler(connection *conn) {
 
     /* IB channel only has POLLIN event */
     if (conn->read_handler || conn->write_handler) {
-        int ae_pri = connPriorityToAePriority(conn);
-        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn, ae_pri) == AE_ERR) {
+        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR) {
             return C_ERR;
+        }
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+            if (aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR) {
+                return C_ERR;
+            }
         }
     } else {
         aeDeleteFileEvent(server.el, conn->fd, AE_READABLE);
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE);
+        }
     }
 
     return C_OK;
@@ -1206,9 +1213,13 @@ static int connRdmaConnect(connection *conn,
 
     cm_id = rdma_conn->cm_id;
     ctx = cm_id->context;
-    int ae_pri = connPriorityToAePriority(conn);
-    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn, ae_pri) == AE_ERR) {
+    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
         return C_ERR;
+    }
+    if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+        if (aeCreateFileEvent(server.hp_el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
+            return C_ERR;
+        }
     }
 
     conn->conn_handler = connect_handler;
@@ -1228,9 +1239,13 @@ static int connRdmaBlockingConnect(connection *conn, const char *addr, int port,
 
     cm_id = rdma_conn->cm_id;
     ctx = cm_id->context;
-    int ae_pri = connPriorityToAePriority(conn);
-    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn, ae_pri) == AE_ERR) {
+    if (aeCreateFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
         return C_ERR;
+    }
+    if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+        if (aeCreateFileEvent(server.hp_el, ctx->cm_channel->fd, AE_READABLE, rdmaCMeventHandler, conn) == AE_ERR) {
+            return C_ERR;
+        }
     }
 
     do {
@@ -1253,6 +1268,9 @@ static void connRdmaClose(connection *conn) {
 
     if (conn->fd != -1) {
         aeDeleteFileEvent(server.el, conn->fd, AE_READABLE);
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE);
+        }
         conn->fd = -1;
     }
 
@@ -1282,6 +1300,9 @@ static void connRdmaClose(connection *conn) {
     rdma_destroy_id(cm_id);
     if (ctx->cm_channel) {
         aeDeleteFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE);
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH && server.hp_el) {
+            aeDeleteFileEvent(server.hp_el, ctx->cm_channel->fd, AE_READABLE);
+        }
         rdma_destroy_event_channel(ctx->cm_channel);
     }
 

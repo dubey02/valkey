@@ -220,14 +220,14 @@
                 "since": "10.0.0",
                 "arguments": [
                     {
-                        "name": "normal-priority",
+                        "name": "normal",
                         "type": "pure-token",
-                        "token": "normal-priority"
+                        "token": "normal"
                     },
                     {
-                        "name": "high-priority",
+                        "name": "prioritized",
                         "type": "pure-token",
-                        "token": "high-priority"
+                        "token": "prioritized"
                     }
                 ]
             },

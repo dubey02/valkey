@@ -3,134 +3,122 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 start_server {tags {"socket-prioritization"}} {
-    
-    test {Socket Prioritization: Get/Set Configurations} {
-        # Check defaults
-        assert_equal 5000 [lindex [r config get event-loop-normal-events-quota-us] 1]
-        
-        
-        # Modify event-loop-normal-events-quota-us
-        r config set event-loop-normal-events-quota-us 1000
-        assert_equal 1000 [lindex [r config get event-loop-normal-events-quota-us] 1]
-        
-        # Reset
-        r config set event-loop-normal-events-quota-us 5000
-    }
-    
-    test {Socket Prioritization: Event Loop Throttling and Telemetry under small quota} {
-        # Set quota to 1 microsecond to force throttling
-        r config set event-loop-normal-events-quota-us 1
-        
-        # Create 250 separate client connections to trigger quota check.
-        # In TLS mode, calling PING ensures the TLS handshake completes before the server enters sleep.
-        set initial_clients [getInfoProperty [r info clients] connected_clients]
-        set clients {}
-        for {set i 0} {$i < 250} {incr i} {
-            set cl [valkey [srv "host"] [srv "port"] 0 $::tls]
-            if {$::tls} {
-                $cl ping
-            }
-            lappend clients $cl
-        }
-        
-        # Open a control client and send DEBUG SLEEP asynchronously to pause the server
-        set control_cl [valkey [srv "host"] [srv "port"] 0 $::tls]
-
-        # Polling loop: wait for all 251 client connections to be established on the server before sending SET commands
-        wait_for_condition 100 20 {
-            [getInfoProperty [r info clients] connected_clients] >= $initial_clients + 251
-        } else {
-            fail "Timeout waiting for clients to connect"
-        }
-
-        r config resetstat
-
-        $control_cl write "*3\r\n\$5\r\nDEBUG\r\n\$5\r\nSLEEP\r\n\$3\r\n1.0\r\n"
-        $control_cl flush
-        
-        # Write 1KB payload command to all 250 clients while the server is sleeping.
-        # This forces all 250 events to accumulate concurrently in the OS kernel's epoll ready list.
-        set val [string repeat "x" 1024]
-        set single_cmd "*3\r\n\$3\r\nSET\r\n\$7\r\npipekey\r\n\$1024\r\n$val\r\n"
-        foreach cl $clients {
-            $cl write $single_cmd
-            $cl flush
-        }
-        
-        # Polling loop: wait for the server to wake up from sleep and process all 250 accumulated normal events
-        wait_for_condition 200 50 {
-            [getInfoProperty [r info stats] event_loop_normal_events_processed_total] >= 250
-        } else {
-            fail "Timeout waiting for server to process accumulated events"
-        }
-        
-        # Read response from all of them
-        foreach cl $clients {
-            $cl read
-            $cl close
-        }
-        
-        # Clean up the control client
-        $control_cl read
-        $control_cl close
-        
-        # Get info stats
-        set info [r info stats]
-        
-        # Extract our telemetry metrics
-        regexp {event_loop_normal_events_deferred_total:(\d+)} $info -> throttled_events
-        regexp {event_loop_normal_events_deferred_cycles_total:(\d+)} $info -> limit_exceeded
-        regexp {event_loop_normal_events_processed_total:(\d+)} $info -> normal_processed
-        regexp {event_loop_priority_events_processed_total:(\d+)} $info -> priority_processed
-        
-        # Verify that because the quota was 1us and we forced 250 concurrent client events,
-        # we definitely exceeded it and throttled normal events!
-        assert {$throttled_events > 0}
-        assert {$limit_exceeded > 0}
-        assert {$normal_processed > 0}
-        assert {$priority_processed >= 0}
-        
-        # Reset quota to default
-        r config set event-loop-normal-events-quota-us 5000
-    } {OK} {needs:debug external:skip}
-
     test {Socket Prioritization: CLIENT LIST and CLIENT KILL QOS filter} {
         set c1 [valkey_client]
         $c1 client setname qostestclient
 
         # By default client is normal priority
-        set res [r client list qos normal-priority name qostestclient]
-        assert_match "*name=qostestclient*qos=normal-priority*" $res
+        set res [r client list qos normal name qostestclient]
+        assert_match "*name=qostestclient*qos=normal*" $res
 
-        set res_high [r client list qos high-priority name qostestclient]
+        set res_high [r client list qos prioritized name qostestclient]
         assert_equal "" $res_high
 
         # Test invalid qos argument
         assert_error "*Unknown qos*" {r client list qos invalid_qos}
 
         # Kill client by qos
-        set killed [r client kill qos normal-priority name qostestclient]
+        set killed [r client kill qos normal name qostestclient]
         assert_equal 1 $killed
         assert_error "*I/O error*" {$c1 ping}
         catch {$c1 close}
     }
 
-    test {Socket Prioritization: Event Loop Processed Counters in INFO stats} {
-        set info [r info stats]
-        assert_match "*event_loop_priority_events_processed_total:*" $info
-        assert_match "*event_loop_normal_events_processed_total:*" $info
+    test {Socket Prioritization: Replication QoS classification and CLIENT KILL} {
+        # Start a replica server and verify that replication links are upgraded to high priority
+        start_server {} {
+            set replica [srv 0 client]
+            set replica_host [srv 0 host]
+            set replica_port [srv 0 port]
+            set primary [srv -1 client]
+            set primary_host [srv -1 host]
+            set primary_port [srv -1 port]
 
-        set initial_normal [getInfoProperty $info event_loop_normal_events_processed_total]
-        r ping
-        r ping
-        set info [r info stats]
-        set new_normal [getInfoProperty $info event_loop_normal_events_processed_total]
-        assert {$new_normal > $initial_normal}
+            # Connect replica to primary
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [string match "*role:slave*master_link_status:up*" [$replica info replication]]
+            } else {
+                fail "Can't turn the instance into a replica"
+            }
 
-        r config resetstat
-        set info [r info stats]
-        # Processing commands over the normal connection increments event_loop_normal_events_processed_total by 1
-        assert_lessthan_equal [getInfoProperty $info event_loop_normal_events_processed_total] 1
-        assert_equal 0 [getInfoProperty $info event_loop_priority_events_processed_total]
+            # On primary server, verify that a client connection has qos=prioritized for the replica
+            set rep_list [$primary client list qos prioritized]
+            assert_match "*qos=prioritized*" $rep_list
+
+            set val [string repeat "a" 1024]
+            for {set i 0} {$i < 50} {incr i} {
+                $primary set "key:$i" $val
+            }
+            $primary ping
+
+            # Wait for replica to sync the keys
+            wait_for_condition 50 100 {
+                [$replica dbsize] == 50
+            } else {
+                fail "Replica failed to sync 50 keys"
+            }
+
+            # Verify CLIENT KILL qos prioritized kills the replica connection
+            set killed [$primary client kill qos prioritized]
+            assert {$killed >= 1}
+        }
+    } {} {external:skip}
+}
+
+start_server {tags {"socket-prioritization external:skip"}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+
+    test "Populate standalone primary with 1000 keys" {
+        for {set k 0} {$k < 1000} {incr k} {
+            $primary set "benchkey:$k" [string repeat "x" 128]
+        }
+    }
+
+    start_server {} {
+        set replica1 [srv 0 client]
+        start_server {} {
+            set replica2 [srv 0 client]
+
+            test "Benchmark standalone replica sync under pipeline load with high-priority event loop" {
+                set load_clients {}
+                for {set c 0} {$c < 5} {incr c} {
+                    lappend load_clients [valkey $primary_host $primary_port 0 $::tls]
+                }
+
+                set val [string repeat "x" 256]
+                set pipeline ""
+                for {set p 0} {$p < 20} {incr p} {
+                    append pipeline "*3\r\n\$3\r\nSET\r\n\$7\r\npipekey\r\n\$256\r\n$val\r\n"
+                }
+
+                $replica1 replicaof $primary_host $primary_port
+                $replica2 replicaof $primary_host $primary_port
+
+                set total_ops 0
+                for {set iter 0} {$iter < 10} {incr iter} {
+                    foreach cl $load_clients {
+                        catch {
+                            $cl write $pipeline
+                            $cl flush
+                            incr total_ops 20
+                            for {set r 0} {$r < 20} {incr r} { $cl read }
+                        }
+                    }
+                }
+
+                wait_for_condition 100 50 {
+                    [status $primary connected_slaves] == 2 &&
+                    [$replica1 dbsize] == 1000 &&
+                    [$replica2 dbsize] == 1000
+                } else {
+                    fail "Replicas failed to complete sync during pipelined load"
+                }
+
+                foreach cl $load_clients { $cl close }
+            }
+        }
     }
 }

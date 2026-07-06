@@ -1875,13 +1875,9 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
         connClose(conn);
         return;
     }
-    /* If Server is running in Sentinel mode, set the connection priority to high */
-    if (server.sentinel_mode) {
-        connSetPriority(conn, CONN_PRIORITY_HIGH);
-    } else {
-        /* Default priority is normal */
-        connSetPriority(conn, CONN_PRIORITY_NORMAL);
-    }
+    /* Default priority is normal */
+    connSetPriority(conn, CONN_PRIORITY_NORMAL);
+
     /* Create connection and client */
     if ((c = createClient(conn)) == NULL) {
         serverLog(LL_WARNING, "Error registering fd event for the new client connection: %s (addr=%s laddr=%s)",
@@ -6155,9 +6151,9 @@ char *getClientTypeName(int client_class) {
 }
 
 int getClientQoSByName(char *name) {
-    if (!strcasecmp(name, "normal-priority"))
+    if (!strcasecmp(name, "normal"))
         return CONN_PRIORITY_NORMAL;
-    else if (!strcasecmp(name, "high-priority"))
+    else if (!strcasecmp(name, "prioritized"))
         return CONN_PRIORITY_HIGH;
     else
         return -1;
@@ -6165,9 +6161,9 @@ int getClientQoSByName(char *name) {
 
 const char *getClientQoSName(int qos) {
     switch (qos) {
-    case CONN_PRIORITY_NORMAL: return "normal-priority";
-    case CONN_PRIORITY_HIGH: return "high-priority";
-    default: return "normal-priority";
+    case CONN_PRIORITY_NORMAL: return "normal";
+    case CONN_PRIORITY_HIGH: return "prioritized";
+    default: return "normal";
     }
 }
 

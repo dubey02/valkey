@@ -1495,8 +1495,8 @@ struct COMMAND_ARG CLIENT_KILL_filter_new_format_skipme_Subargs[] = {
 
 /* CLIENT KILL filter new_format qos argument table */
 struct COMMAND_ARG CLIENT_KILL_filter_new_format_qos_Subargs[] = {
-{MAKE_ARG("normal-priority",ARG_TYPE_PURE_TOKEN,-1,"NORMAL-PRIORITY",NULL,NULL,CMD_ARG_NONE,0,NULL)},
-{MAKE_ARG("high-priority",ARG_TYPE_PURE_TOKEN,-1,"HIGH-PRIORITY",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("normal",ARG_TYPE_PURE_TOKEN,-1,"NORMAL",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("prioritized",ARG_TYPE_PURE_TOKEN,-1,"PRIORITIZED",NULL,NULL,CMD_ARG_NONE,0,NULL)},
 };
 
 /* CLIENT KILL filter new_format not_client_type argument table */
@@ -1598,8 +1598,8 @@ struct COMMAND_ARG CLIENT_LIST_skipme_Subargs[] = {
 
 /* CLIENT LIST qos argument table */
 struct COMMAND_ARG CLIENT_LIST_qos_Subargs[] = {
-{MAKE_ARG("normal-priority",ARG_TYPE_PURE_TOKEN,-1,"NORMAL-PRIORITY",NULL,NULL,CMD_ARG_NONE,0,NULL)},
-{MAKE_ARG("high-priority",ARG_TYPE_PURE_TOKEN,-1,"HIGH-PRIORITY",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("normal",ARG_TYPE_PURE_TOKEN,-1,"NORMAL",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("prioritized",ARG_TYPE_PURE_TOKEN,-1,"PRIORITIZED",NULL,NULL,CMD_ARG_NONE,0,NULL)},
 };
 
 /* CLIENT LIST not_client_type argument table */

@@ -10160,7 +10160,7 @@ int VM_EventLoopAdd(int fd, int mask, ValkeyModuleEventLoopFunc func, void *user
 
     int aeMask = eventLoopToAeMask(mask);
 
-    if (aeCreateFileEvent(server.el, fd, aeMask, aeProc, data, AE_PRIORITY_NORMAL) != AE_OK) {
+    if (aeCreateFileEvent(server.el, fd, aeMask, aeProc, data) != AE_OK) {
         if (aeGetFileEvents(server.el, fd) == AE_NONE) zfree(data);
         return VALKEYMODULE_ERR;
     }

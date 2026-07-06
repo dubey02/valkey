@@ -73,17 +73,12 @@ typedef void aeBeforeSleepProc(struct aeEventLoop *eventLoop);
 typedef void aeAfterSleepProc(struct aeEventLoop *eventLoop, int numevents);
 typedef int aeCustomPollProc(struct aeEventLoop *eventLoop);
 
-#define AE_PRIORITY_NORMAL 0
-#define AE_PRIORITY_HIGH 1
-#define AE_NORMAL_EVENTS_QUOTA_BATCH 64
-
 /* File event structure */
 typedef struct aeFileEvent {
     int mask; /* one of AE_(READABLE|WRITABLE|BARRIER) */
     aeFileProc *rfileProc;
     aeFileProc *wfileProc;
     void *clientData;
-    int priority; /* AE_PRIORITY_NORMAL or AE_PRIORITY_HIGH */
 } aeFileEvent;
 
 /* Time event structure */
@@ -121,25 +116,17 @@ typedef struct aeEventLoop {
     pthread_mutex_t poll_mutex;
     int flags;
 
-    /* Prioritization & Deferral additions */
-    int normal_events_deferred_last_cycle; /* Flag indicating if normal events were deferred in the last loop */
-    long long normal_events_quota_us;      /* Time quota for normal events in event loop (us) */
-
-    /* QoS Telemetry */
-    unsigned long long stats_priority_events_processed_total;
-    unsigned long long stats_normal_events_processed_total;
-    long long stats_normal_events_deferred_total;
-    long long stats_normal_events_deferred_cycles_total;
-    const char *stats_normal_events_deferred_last_reason;
+    /* QoS */
+    struct aeEventLoop *hp_event_loop;
+    long long last_poll_us;
 } aeEventLoop;
 
 /* Prototypes */
 aeEventLoop *aeCreateEventLoop(int setsize);
 void aeDeleteEventLoop(aeEventLoop *eventLoop);
 void aeStop(aeEventLoop *eventLoop);
-int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData, int priority);
+int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData);
 void aeDeleteFileEvent(aeEventLoop *eventLoop, int fd, int mask);
-void aeSetFileEventPriority(aeEventLoop *eventLoop, int fd, int priority);
 int aeGetFileEvents(aeEventLoop *eventLoop, int fd);
 void *aeGetFileClientData(aeEventLoop *eventLoop, int fd);
 long long aeCreateTimeEvent(aeEventLoop *eventLoop,

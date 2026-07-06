@@ -2624,14 +2624,6 @@ static int updateHZ(const char **err) {
     return 1;
 }
 
-static int updateEventLoopNormalQuotaUs(const char **err) {
-    UNUSED(err);
-    if (server.el) {
-        server.el->normal_events_quota_us = server.event_loop_normal_events_quota_us;
-    }
-    return 1;
-}
-
 static int updatePort(const char **err) {
     connListener *listener = listenerByType(CONN_TYPE_SOCKET);
 
@@ -3542,7 +3534,6 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("event-loop-normal-events-quota-us", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.event_loop_normal_events_quota_us, 5000, INTEGER_CONFIG, NULL, updateEventLoopNormalQuotaUs),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),

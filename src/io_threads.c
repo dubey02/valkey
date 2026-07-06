@@ -13,16 +13,16 @@
 #define IO_SPSC_QUEUE_SIZE 4096
 
 static _Thread_local int thread_id = 0;
-static _Thread_local mpscTicket io_thread_ticket[CONN_PRIORITY_COUNT] = {0};
+static _Thread_local mpscTicket io_thread_ticket = {0};
 /* Backlog of responses when io_shared_outbox is full. Should be rare. */
-static _Thread_local list *pending_io_responses[CONN_PRIORITY_COUNT] = {NULL, NULL};
+static _Thread_local list *pending_io_responses = NULL;
 static pthread_t io_threads[IO_THREADS_MAX_NUM] = {0};
 static pthread_mutex_t io_threads_mutex[IO_THREADS_MAX_NUM];
 static int cur_epoll_thread = 0;
 // Main -> IO: Shared Queue (Single Producer Multi Consumer) where all IO threads pull jobs from
-static spmcQueue io_shared_inbox[CONN_PRIORITY_COUNT] = {0};
+static spmcQueue io_shared_inbox = {0};
 // IO -> Main: Response Channel (Multi Producer Single Consumer) used by IO threads to send results back to main-thread
-static mpscQueue io_shared_outbox[CONN_PRIORITY_COUNT] = {0};
+static mpscQueue io_shared_outbox = {0};
 // Main -> IO (Thread-Specific) for tasks that must run on specific IO thread where IO threads check their private inbox before the shared queue
 static spscQueue io_private_inbox[IO_THREADS_MAX_NUM] = {0};
 static size_t io_jobs_submitted;
@@ -186,7 +186,7 @@ void IOThreadsAfterSleep(int numevents) {
     if (now - last_sample_time < IO_SAMPLE_RATE_MS) return;
     last_sample_time = now;
 
-    size_t q_size = spmcSize(&io_shared_inbox[CONN_PRIORITY_NORMAL]) + spmcSize(&io_shared_inbox[CONN_PRIORITY_HIGH]);
+    size_t q_size = spmcSize(&io_shared_inbox);
     spmc_size_sum += q_size;
     sample_count++;
 
@@ -222,7 +222,7 @@ void IOThreadsAfterSleep(int numevents) {
         /* Don't suspend if work remains in the specific thread's queue... */
         if (!spscIsEmpty(&io_private_inbox[tid])) return;
         /* ...or if we are dropping to 1 thread but the global queue still has work */
-        if (target == 1 && (!spmcIsEmpty(&io_shared_inbox[CONN_PRIORITY_NORMAL]) || !spmcIsEmpty(&io_shared_inbox[CONN_PRIORITY_HIGH]))) return;
+        if (target == 1 && !spmcIsEmpty(&io_shared_inbox)) return;
 
         pthread_mutex_lock(&io_threads_mutex[tid]);
         server.active_io_threads_num--;
@@ -239,11 +239,11 @@ void ioThreadPoll(aeEventLoop *el) {
     atomic_store_explicit(&server.io_poll_state, AE_IO_STATE_DONE, memory_order_release);
 }
 
-static void flushPendingList(list **pending_list, mpscQueue *outbox, mpscTicket *ticket, int blocking) {
-    if (*pending_list == NULL) return;
+static void flushPendingIOResponses(int blocking) {
+    if (!pending_io_responses) return;
     listIter li;
     listNode *ln;
-    listRewind(*pending_list, &li);
+    listRewind(pending_io_responses, &li);
 
     while ((ln = listNext(&li))) {
         void *job = listNodeValue(ln);
@@ -251,26 +251,21 @@ static void flushPendingList(list **pending_list, mpscQueue *outbox, mpscTicket 
 
         /* Try to enqueue. If blocking is set, retry until success. */
         do {
-            pushed = mpscEnqueue(outbox, job, ticket);
+            pushed = mpscEnqueue(&io_shared_outbox, job, &io_thread_ticket);
             if (pushed || !blocking || server.crashed) break; /* On server crash we kill the IO threads, no point in sending back jobs to the main-thread. */
             atomic_thread_fence(memory_order_acquire);
         } while (true);
 
         if (pushed) {
-            listDelNode(*pending_list, ln);
+            listDelNode(pending_io_responses, ln);
         } else {
             return;
         }
     }
 
     /* List is fully drained */
-    listRelease(*pending_list);
-    *pending_list = NULL;
-}
-
-static void flushPendingIOResponses(int blocking) {
-    flushPendingList(&pending_io_responses[CONN_PRIORITY_HIGH], &io_shared_outbox[CONN_PRIORITY_HIGH], &io_thread_ticket[CONN_PRIORITY_HIGH], blocking);
-    flushPendingList(&pending_io_responses[CONN_PRIORITY_NORMAL], &io_shared_outbox[CONN_PRIORITY_NORMAL], &io_thread_ticket[CONN_PRIORITY_NORMAL], blocking);
+    listRelease(pending_io_responses);
+    pending_io_responses = NULL;
 }
 
 /* Define a cleanup function that will clean all thread resources */
@@ -282,32 +277,6 @@ void cleanupThreadResources(void *dummy) {
 
     /* Free the shared query buffer */
     freeSharedQueryBuf();
-}
-
-static inline void processTaggedSPMCJob(void *tagged_job) {
-    void *data;
-    int type;
-    untagJob(tagged_job, &data, &type);
-
-    switch (type) {
-    case JOB_REQ_READ_CLIENT:
-        ioThreadReadQueryFromClient((client *)data);
-        break;
-    case JOB_REQ_WRITE_CLIENT:
-        ioThreadWriteToClient((client *)data);
-        break;
-    case JOB_REQ_FREE_OBJ:
-        decrRefCount(data);
-        break;
-    case JOB_REQ_ACCEPT:
-        ioThreadAccept((client *)data);
-        break;
-    case JOB_REQ_POLL:
-        ioThreadPoll((aeEventLoop *)data);
-        break;
-    default:
-        serverPanic("Invalid SPMC job type: %d", type);
-    }
 }
 
 static void *IOThreadMain(void *myid) {
@@ -358,23 +327,33 @@ static void *IOThreadMain(void *myid) {
             processed += batch_count;
         }
 
-        /* PRIORITY 2: Shared Global Queues (SPMC) Bounded Scheduling.
-         * Pass 1: Process up to BATCH_SIZE high-priority jobs first.
-         * Pass 2: Process a single normal-priority job after servicing the high-priority batch.
-         * Rationale: By bounding Pass 1 to BATCH_SIZE and dequeuing a single normal job in Pass 2,
-         * worker threads guarantee steady progress on normal requests (preventing starvation) while
-         * immediately returning to check the high-priority inbox on the next iteration (ensuring
-         * minimal latency for high-priority requests). */
-        void *tagged_job;
-        int hp_processed = 0;
-        while (hp_processed < BATCH_SIZE && (tagged_job = spmcDequeue(&io_shared_inbox[CONN_PRIORITY_HIGH])) != NULL) {
-            processTaggedSPMCJob(tagged_job);
-            processed++;
-            hp_processed++;
-        }
+        /* PRIORITY 2: Shared Global Queue (SPMC)
+         * Only checked after SPSC is drained. */
+        void *tagged_job = spmcDequeue(&io_shared_inbox);
+        if (tagged_job) {
+            void *data;
+            int type;
+            untagJob(tagged_job, &data, &type);
 
-        if ((tagged_job = spmcDequeue(&io_shared_inbox[CONN_PRIORITY_NORMAL])) != NULL) {
-            processTaggedSPMCJob(tagged_job);
+            switch (type) {
+            case JOB_REQ_READ_CLIENT:
+                ioThreadReadQueryFromClient((client *)data);
+                break;
+            case JOB_REQ_WRITE_CLIENT:
+                ioThreadWriteToClient((client *)data);
+                break;
+            case JOB_REQ_FREE_OBJ:
+                decrRefCount(data);
+                break;
+            case JOB_REQ_ACCEPT:
+                ioThreadAccept((client *)data);
+                break;
+            case JOB_REQ_POLL:
+                ioThreadPoll((aeEventLoop *)data);
+                break;
+            default:
+                serverPanic("Invalid SPMC job type: %d", type);
+            }
             processed++;
         }
 
@@ -384,11 +363,7 @@ static void *IOThreadMain(void *myid) {
 
         /* If both queues were empty (no processing done), wait for signal. */
         if (processed == 0) {
-            int has_pending = 0;
-            for (int p = 0; p < CONN_PRIORITY_COUNT; p++) {
-                if (pending_io_responses[p]) has_pending = 1;
-            }
-            if (unlikely(has_pending)) {
+            if (unlikely(pending_io_responses)) {
                 flushPendingIOResponses(0);
             } else {
                 /* If it is locked. We should block until main thread unlocks it. */
@@ -470,7 +445,7 @@ int updateIOThreads(const char **err) {
      * in that state, we will deadlock (Main thread waits for worker, Worker waits for queue space). */
     size_t pending = getPendingIOResponsesCount();
 
-    if (pending > io_shared_outbox[CONN_PRIORITY_NORMAL].queue_size + io_shared_outbox[CONN_PRIORITY_HIGH].queue_size) {
+    if (pending > io_shared_outbox.queue_size) {
         if (err) *err = "Can't update IO threads under load, try again later";
         return 0;
     }
@@ -509,10 +484,8 @@ void initIOThreads(int prev_threads_num) {
         server.active_io_threads_num = 1; /* We start with threads not active. */
         server.io_poll_state = AE_IO_STATE_NONE;
         server.io_ae_fired_events = 0;
-        for (int p = 0; p < CONN_PRIORITY_COUNT; p++) {
-            spmcInit(&io_shared_inbox[p], IO_SPMC_QUEUE_SIZE);
-            mpscInit(&io_shared_outbox[p], IO_MPSC_QUEUE_SIZE);
-        }
+        spmcInit(&io_shared_inbox, IO_SPMC_QUEUE_SIZE);
+        mpscInit(&io_shared_outbox, IO_MPSC_QUEUE_SIZE);
         io_jobs_submitted = 0;
         atomic_init(&io_jobs_finished, 0);
         prefetchCommandsBatchInit();
@@ -537,6 +510,8 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
+    /* Don't offload clients with active slot migration jobs */
+    if (c->slot_migration_job) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
@@ -545,9 +520,7 @@ int trySendReadToIOThreads(client *c) {
     c->io_read_state = CLIENT_PENDING_IO;
     connSetPostponeUpdateState(c->conn, 1);
 
-    int qidx = connGetPriority(c->conn);
-
-    if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
+    if (unlikely(spmcEnqueue(&io_shared_inbox, tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
         c->read_flags = 0;
         c->io_read_state = CLIENT_IDLE;
         connSetPostponeUpdateState(c->conn, 0);
@@ -574,6 +547,8 @@ int trySendWriteToIOThreads(client *c) {
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state != REPLICA_STATE_ONLINE) return C_ERR;
     /* We can't offload debugged clients as the main-thread may read at the same time  */
     if (c->flag.lua_debug) return C_ERR;
+    /* Don't offload clients with active slot migration jobs */
+    if (c->slot_migration_job) return C_ERR;
 
     int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
@@ -602,10 +577,7 @@ int trySendWriteToIOThreads(client *c) {
     c->write_flags = is_replica ? WRITE_FLAGS_IS_REPLICA : 0;
     c->io_write_state = CLIENT_PENDING_IO;
     void *job = tagJob(c, JOB_REQ_WRITE_CLIENT);
-
-    int qidx = connGetPriority(c->conn);
-
-    if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], job) == false)) {
+    if (unlikely(spmcEnqueue(&io_shared_inbox, job) == false)) {
         c->io_write_state = CLIENT_IDLE;
         connSetPostponeUpdateState(c->conn, 0);
         c->write_flags = 0;
@@ -722,7 +694,7 @@ int tryOffloadFreeObjToIOThreads(robj *obj) {
     if (obj->encoding != OBJ_ENCODING_RAW || obj->type != OBJ_STRING) return C_ERR;
 
     void *job = tagJob(obj, JOB_REQ_FREE_OBJ);
-    if (unlikely(spmcEnqueue(&io_shared_inbox[CONN_PRIORITY_NORMAL], job) == false)) return C_ERR;
+    if (unlikely(spmcEnqueue(&io_shared_inbox, job) == false)) return C_ERR;
     io_jobs_submitted++;
     server.stat_io_freed_objects++;
     return C_OK;
@@ -771,7 +743,7 @@ void trySendPollJobToIOThreads(void) {
 
     /* Use SPMC to minimize polling overhead. At high thread counts, use private SPSC queues for lower latency. */
     if (server.active_io_threads_num <= 9) {
-        if (unlikely(spmcEnqueue(&io_shared_inbox[CONN_PRIORITY_NORMAL], job) == false)) {
+        if (unlikely(spmcEnqueue(&io_shared_inbox, job) == false)) {
             server.io_poll_state = AE_IO_STATE_NONE;
             aeSetPollProtect(server.el, 0);
             return;
@@ -791,18 +763,16 @@ void trySendPollJobToIOThreads(void) {
 }
 
 void sendToMainThread(void *data, int type) {
-    client *c = (client *)data;
-    int qidx = connGetPriority(c->conn);
-
-    if (unlikely(pending_io_responses[qidx])) {
-        flushPendingList(&pending_io_responses[qidx], &io_shared_outbox[qidx], &io_thread_ticket[qidx], 0);
+    if (unlikely(pending_io_responses)) {
+        flushPendingIOResponses(0);
     }
     void *job = tagJob(data, type);
-    if (unlikely(pending_io_responses[qidx] || !mpscEnqueue(&io_shared_outbox[qidx], job, &io_thread_ticket[qidx]))) {
-        if (pending_io_responses[qidx] == NULL) {
-            pending_io_responses[qidx] = listCreate();
+    if (unlikely(pending_io_responses || !mpscEnqueue(&io_shared_outbox, job, &io_thread_ticket))) {
+        /* Failed to push new job: initialize list if needed and save job */
+        if (pending_io_responses == NULL) {
+            pending_io_responses = listCreate();
         }
-        listAddNodeTail(pending_io_responses[qidx], job);
+        listAddNodeTail(pending_io_responses, job);
     }
 }
 
@@ -847,7 +817,7 @@ int trySendAcceptToIOThreads(connection *conn) {
     connSetPostponeUpdateState(c->conn, 1);
 
     void *job = tagJob(c, JOB_REQ_ACCEPT);
-    if (unlikely(spmcEnqueue(&io_shared_inbox[CONN_PRIORITY_NORMAL], job) == false)) {
+    if (unlikely(spmcEnqueue(&io_shared_inbox, job) == false)) {
         c->io_read_state = CLIENT_IDLE;
         c->flag.pending_read = 0;
         connSetPostponeUpdateState(c->conn, 0);
@@ -890,39 +860,6 @@ static void handleWriteJobs(client **write_jobs, int write_count) {
 }
 
 #define JOB_BATCH_SIZE (16)
-static int processOutboxBatch(mpscQueue *outbox) {
-    void *jobs[JOB_BATCH_SIZE];
-    client *read_jobs[JOB_BATCH_SIZE];
-    client *write_jobs[JOB_BATCH_SIZE];
-    int received_responses = 0;
-    int read_count = 0;
-    int write_count = 0;
-
-    while (received_responses < JOB_BATCH_SIZE) {
-        int dequeued_count = mpscDequeueBatch(outbox, jobs, JOB_BATCH_SIZE - received_responses);
-        if (dequeued_count == 0) break;
-        received_responses += dequeued_count;
-        for (int i = 0; i < dequeued_count; i++) {
-            void *data;
-            int job_type;
-            untagJob(jobs[i], &data, &job_type);
-            client *c = (client *)data;
-            if (job_type == JOB_RES_READ_CLIENT) {
-                serverAssert(c->io_read_state == CLIENT_COMPLETED_IO);
-                read_jobs[read_count++] = c;
-            } else if (job_type == JOB_RES_WRITE_CLIENT) {
-                serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
-                write_jobs[write_count++] = c;
-            } else {
-                serverPanic("Unknown job type %d", job_type);
-            }
-        }
-    }
-    if (read_count) handleReadJobs(read_jobs, read_count);
-    if (write_count) handleWriteJobs(write_jobs, write_count);
-    return received_responses;
-}
-
 int processIOThreadsResponses(void) {
     /* We don't check for threads number  since some threads may return jobs then deactivate/shut-down */
 
@@ -930,21 +867,48 @@ int processIOThreadsResponses(void) {
     if (getPendingIOResponsesCount() == 0) return 0;
 
     int total_processed = 0;
-    int processed_now;
+    void *jobs[JOB_BATCH_SIZE];
+    client *read_jobs[JOB_BATCH_SIZE];
+    client *write_jobs[JOB_BATCH_SIZE];
 
-    /* Pass 1: Drain all currently ready high-priority responses */
-    while ((processed_now = processOutboxBatch(&io_shared_outbox[CONN_PRIORITY_HIGH])) > 0) {
-        total_processed += processed_now;
-    }
+    /* Loop until we consume all pending jobs */
+    while (1) {
+        int received_responses = 0;
+        int dequeued_count = 0;
+        int read_count = 0;
+        int write_count = 0;
 
-    /* Pass 2: Process normal-priority responses in batches, checking high-priority outbox between batches */
-    while ((processed_now = processOutboxBatch(&io_shared_outbox[CONN_PRIORITY_NORMAL])) > 0) {
-        total_processed += processed_now;
-        /* Interleaving check: drain any newly arrived high-priority responses */
-        int hp_now;
-        while ((hp_now = processOutboxBatch(&io_shared_outbox[CONN_PRIORITY_HIGH])) > 0) {
-            total_processed += hp_now;
+        /* Try to dequeue JOB_BATCH_SIZE */
+        while (received_responses < JOB_BATCH_SIZE) {
+            dequeued_count = mpscDequeueBatch(&io_shared_outbox, jobs, JOB_BATCH_SIZE - received_responses);
+
+            /* Stop if we can't get more jobs from the queue. */
+            if (dequeued_count == 0) break;
+
+            received_responses += dequeued_count;
+            total_processed += dequeued_count;
+
+            for (int i = 0; i < dequeued_count; i++) {
+                void *data;
+                int job_type;
+                untagJob(jobs[i], &data, &job_type);
+                client *c = (client *)data;
+                if (job_type == JOB_RES_READ_CLIENT) {
+                    serverAssert(c->io_read_state == CLIENT_COMPLETED_IO);
+                    read_jobs[read_count++] = c;
+                } else if (job_type == JOB_RES_WRITE_CLIENT) {
+                    serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
+                    write_jobs[write_count++] = c;
+                } else {
+                    serverPanic("Unknown job type %d", job_type);
+                }
+            }
         }
+
+        if (read_count) handleReadJobs(read_jobs, read_count);
+        if (write_count) handleWriteJobs(write_jobs, write_count);
+
+        /* If the queue was empty at the last try - don't try again */
+        if (dequeued_count == 0) return total_processed;
     }
-    return total_processed;
 }

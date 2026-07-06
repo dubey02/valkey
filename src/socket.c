@@ -110,23 +110,28 @@ static int connSocketConnect(connection *conn,
                              ConnectionCallbackFunc connect_handler) {
     int fd = anetTcpNonBlockBestEffortBindConnect(NULL, addr, port, src_addr, multipath);
     if (fd == -1) {
-        conn->state = CONN_STATE_ERROR;
-        conn->last_errno = errno;
-        return C_ERR;
+        goto error;
     }
 
     conn->fd = fd;
     conn->state = CONN_STATE_CONNECTING;
 
     conn->conn_handler = connect_handler;
-    int ae_pri = connPriorityToAePriority(conn);
-    if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn, ae_pri) == AE_ERR) {
-        conn->state = CONN_STATE_ERROR;
-        conn->last_errno = errno;
-        return C_ERR;
+    if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR) {
+        goto error;
+    }
+    if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+        if (aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR) {
+            goto error;
+        }
     }
 
     return C_OK;
+
+error:
+    conn->state = CONN_STATE_ERROR;
+    conn->last_errno = errno;
+    return C_ERR;
 }
 
 /* ------ Pure socket connections ------- */
@@ -145,6 +150,9 @@ static void connSocketShutdown(connection *conn) {
 static void connSocketClose(connection *conn) {
     if (conn->fd != -1) {
         aeDeleteFileEvent(server.el, conn->fd, AE_READABLE | AE_WRITABLE);
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE | AE_WRITABLE);
+        }
         close(conn->fd);
         conn->fd = -1;
     }
@@ -240,12 +248,18 @@ static int connSocketSetWriteHandler(connection *conn, ConnectionCallbackFunc fu
         conn->flags |= CONN_FLAG_WRITE_BARRIER;
     else
         conn->flags &= ~CONN_FLAG_WRITE_BARRIER;
-    if (!conn->write_handler)
+    if (!conn->write_handler) {
         aeDeleteFileEvent(server.el, conn->fd, AE_WRITABLE);
-    else {
-        int ae_pri = connPriorityToAePriority(conn);
-        if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn, ae_pri) == AE_ERR)
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_WRITABLE);
+        }
+    } else {
+        if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
             return C_ERR;
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+            if (aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
+                return C_ERR;
+        }
     }
     return C_OK;
 }
@@ -257,12 +271,18 @@ static int connSocketSetReadHandler(connection *conn, ConnectionCallbackFunc fun
     if (func == conn->read_handler) return C_OK;
 
     conn->read_handler = func;
-    if (!conn->read_handler)
+    if (!conn->read_handler) {
         aeDeleteFileEvent(server.el, conn->fd, AE_READABLE);
-    else {
-        int ae_pri = connPriorityToAePriority(conn);
-        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn, ae_pri) == AE_ERR)
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE);
+        }
+    } else {
+        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR)
             return C_ERR;
+        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+            if (aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR)
+                return C_ERR;
+        }
     }
     return C_OK;
 }

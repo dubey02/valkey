@@ -33,6 +33,7 @@
 #include "ae.h"
 #include "anet.h"
 #include "serverassert.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <sys/time.h>
@@ -73,6 +74,18 @@
         assert(pthread_mutex_unlock(&(eventLoop)->poll_mutex) == 0); \
     }
 
+static const int HP_EVENTS_POLL_MASK = 3;
+static const int HP_EVENTS_POLL_CHECK_EVERY_US = 1000;
+/* High Priority events will be handled via hp_event_loop */
+#define PROCESS_HP_EVENTS_IF_NEEDED(hp_event_loop, itr_cnt)                                 \
+    do {                                                                                    \
+        if ((itr_cnt & HP_EVENTS_POLL_MASK) == 0) {                                         \
+            if (ustime() - (hp_event_loop)->last_poll_us > HP_EVENTS_POLL_CHECK_EVERY_US) { \
+                aeProcessEvents((hp_event_loop), AE_FILE_EVENTS | AE_DONT_WAIT);            \
+            }                                                                               \
+        }                                                                                   \
+    } while (0)
+
 aeEventLoop *aeCreateEventLoop(int setsize) {
     aeEventLoop *eventLoop;
     int i;
@@ -92,6 +105,8 @@ aeEventLoop *aeCreateEventLoop(int setsize) {
     eventLoop->aftersleep = NULL;
     eventLoop->custompoll = NULL;
     eventLoop->flags = 0;
+    eventLoop->hp_event_loop = NULL;
+    eventLoop->last_poll_us = 0;
     /* Initialize the eventloop mutex with PTHREAD_MUTEX_ERRORCHECK type */
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
@@ -101,19 +116,7 @@ aeEventLoop *aeCreateEventLoop(int setsize) {
     if (aeApiCreate(eventLoop) == -1) goto err;
     /* Events with mask == AE_NONE are not set. So let's initialize the
      * vector with it. */
-    for (i = 0; i < setsize; i++) {
-        eventLoop->events[i].mask = AE_NONE;
-        eventLoop->events[i].priority = AE_PRIORITY_NORMAL;
-    }
-
-    eventLoop->normal_events_deferred_last_cycle = 0;
-    eventLoop->normal_events_quota_us = 5000;
-    eventLoop->stats_priority_events_processed_total = 0;
-    eventLoop->stats_normal_events_processed_total = 0;
-    eventLoop->stats_normal_events_deferred_total = 0;
-    eventLoop->stats_normal_events_deferred_cycles_total = 0;
-    eventLoop->stats_normal_events_deferred_last_reason = "none";
-
+    for (i = 0; i < setsize; i++) eventLoop->events[i].mask = AE_NONE;
     return eventLoop;
 
 err:
@@ -163,11 +166,8 @@ int aeResizeSetSize(aeEventLoop *eventLoop, int setsize) {
     eventLoop->setsize = setsize;
 
     /* Make sure that if we created new slots, they are initialized with
-     * an AE_NONE mask and AE_PRIORITY_NORMAL priority. */
-    for (i = eventLoop->maxfd + 1; i < setsize; i++) {
-        eventLoop->events[i].mask = AE_NONE;
-        eventLoop->events[i].priority = AE_PRIORITY_NORMAL;
-    }
+     * an AE_NONE mask. */
+    for (i = eventLoop->maxfd + 1; i < setsize; i++) eventLoop->events[i].mask = AE_NONE;
     goto done;
 
 err:
@@ -197,7 +197,7 @@ void aeStop(aeEventLoop *eventLoop) {
     eventLoop->stop = 1;
 }
 
-int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData, int priority) {
+int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData) {
     AE_LOCK(eventLoop);
     int ret = AE_ERR;
 
@@ -208,7 +208,6 @@ int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc
     aeFileEvent *fe = &eventLoop->events[fd];
 
     if (aeApiAddEvent(eventLoop, fd, mask) == -1) goto done;
-    fe->priority = priority;
     fe->mask |= mask;
     if (mask & AE_READABLE) fe->rfileProc = proc;
     if (mask & AE_WRITABLE) fe->wfileProc = proc;
@@ -237,9 +236,6 @@ void aeDeleteFileEvent(aeEventLoop *eventLoop, int fd, int mask) {
     mask = mask & fe->mask;
 
     fe->mask = fe->mask & (~mask);
-    if (fe->mask == AE_NONE) {
-        fe->priority = AE_PRIORITY_NORMAL;
-    }
     if (fd == eventLoop->maxfd && fe->mask == AE_NONE) {
         /* Update the max fd */
         int j;
@@ -258,15 +254,6 @@ void aeDeleteFileEvent(aeEventLoop *eventLoop, int fd, int mask) {
         aeApiDelEvent(eventLoop, fd, mask);
     }
 
-done:
-    AE_UNLOCK(eventLoop);
-}
-
-void aeSetFileEventPriority(aeEventLoop *eventLoop, int fd, int priority) {
-    AE_LOCK(eventLoop);
-    if (fd >= eventLoop->setsize) goto done;
-    aeFileEvent *fe = &eventLoop->events[fd];
-    fe->priority = priority;
 done:
     AE_UNLOCK(eventLoop);
 }
@@ -421,40 +408,6 @@ int aePoll(aeEventLoop *eventLoop, struct timeval *tvp) {
     return ret;
 }
 
-/* Process read or write file events for a given fired event. */
-static inline int aeProcessEvent(aeEventLoop *eventLoop, aeFiredEvent *fevent) {
-    int fd = fevent->fd;
-    aeFileEvent *fe = &eventLoop->events[fd];
-    int mask = fevent->mask;
-    int fired = 0;
-    int invert = fe->mask & AE_BARRIER;
-
-    if (!invert && fe->mask & mask & AE_READABLE) {
-        fe->rfileProc(eventLoop, fd, fe->clientData, mask);
-        fired++;
-        fe = &eventLoop->events[fd]; /* Refresh in case of resize. */
-    }
-
-    /* Fire the writable event. */
-    if (fe->mask & mask & AE_WRITABLE) {
-        if (!fired || fe->wfileProc != fe->rfileProc) {
-            fe->wfileProc(eventLoop, fd, fe->clientData, mask);
-            fired++;
-        }
-    }
-
-    /* If we have to invert the call, fire the readable event now
-     * after the writable one. */
-    if (invert) {
-        fe = &eventLoop->events[fd]; /* Refresh in case of resize. */
-        if ((fe->mask & mask & AE_READABLE) && (!fired || fe->wfileProc != fe->rfileProc)) {
-            fe->rfileProc(eventLoop, fd, fe->clientData, mask);
-            fired++;
-        }
-    }
-    return fired;
-}
-
 /* Process every pending file event, then every pending time event
  * (that may be registered by file event callbacks just processed).
  * Without special flags the function sleeps until some file event
@@ -476,7 +429,6 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
     /* Nothing to do? return ASAP */
     if (!(flags & AE_TIME_EVENTS) && !(flags & AE_FILE_EVENTS)) return 0;
 
-
     /* Note that we want to call aeApiPoll() even if there are no
      * file events to process as long as we want to process time
      * events, in order to sleep until the next time event is ready
@@ -489,6 +441,7 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
         if (eventLoop->beforesleep != NULL && (flags & AE_CALL_BEFORE_SLEEP)) eventLoop->beforesleep(eventLoop);
 
         if (eventLoop->custompoll != NULL) {
+            eventLoop->last_poll_us = ustime();
             numevents = eventLoop->custompoll(eventLoop);
         } else {
             /* The eventLoop->flags may be changed inside beforesleep.
@@ -496,10 +449,9 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
              * the parameter flags always should have the highest priority.
              * That is to say, once the parameter flag is set to AE_DONT_WAIT,
              * no matter what value eventLoop->flags is set to, we should ignore it. */
-            if ((flags & AE_DONT_WAIT) || (eventLoop->flags & AE_DONT_WAIT) || eventLoop->normal_events_deferred_last_cycle) {
+            if ((flags & AE_DONT_WAIT) || (eventLoop->flags & AE_DONT_WAIT)) {
                 tv.tv_sec = tv.tv_usec = 0;
                 tvp = &tv;
-                eventLoop->normal_events_deferred_last_cycle = 0; /* Reset the flag */
             } else if (flags & AE_TIME_EVENTS) {
                 usUntilTimer = usUntilEarliestTimer(eventLoop);
                 if (usUntilTimer >= 0) {
@@ -510,6 +462,7 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
             }
             /* Call the multiplexing API, will return only on timeout or when
              * some event fires. */
+            eventLoop->last_poll_us = ustime();
             numevents = aeApiPoll(eventLoop, tvp);
         }
 
@@ -521,64 +474,59 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
         /* After sleep callback. */
         if (eventLoop->aftersleep != NULL && flags & AE_CALL_AFTER_SLEEP) eventLoop->aftersleep(eventLoop, numevents);
 
-        /* Pass 1: Process all high priority events first.
-         * Note: If a high-priority callback in Pass 1 closes an fd or frees a client, fe->mask is set
-         * to AE_NONE. When Pass 2 iterates over eventLoop->fired[j], checking fe->mask != AE_NONE
-         * guarantees we never execute a handler on a closed or OS-recycled file descriptor. */
         for (j = 0; j < numevents; j++) {
+            if (eventLoop->hp_event_loop != NULL) {
+                PROCESS_HP_EVENTS_IF_NEEDED(eventLoop->hp_event_loop, j);
+            }
             int fd = eventLoop->fired[j].fd;
             aeFileEvent *fe = &eventLoop->events[fd];
-            if (fe->mask != AE_NONE && fe->priority == AE_PRIORITY_HIGH) {
-                int processed_now = aeProcessEvent(eventLoop, &eventLoop->fired[j]);
-                if (processed_now) {
-                    eventLoop->stats_priority_events_processed_total += processed_now;
-                    processed += processed_now;
+            int mask = eventLoop->fired[j].mask;
+            int fired = 0; /* Number of events fired for current fd. */
+
+            /* Normally we execute the readable event first, and the writable
+             * event later. This is useful as sometimes we may be able
+             * to serve the reply of a query immediately after processing the
+             * query.
+             *
+             * However if AE_BARRIER is set in the mask, our application is
+             * asking us to do the reverse: never fire the writable event
+             * after the readable. In such a case, we invert the calls.
+             * This is useful when, for instance, we want to do things
+             * in the beforeSleep() hook, like fsyncing a file to disk,
+             * before replying to a client. */
+            int invert = fe->mask & AE_BARRIER;
+
+            /* Note the "fe->mask & mask & ..." code: maybe an already
+             * processed event removed an element that fired and we still
+             * didn't processed, so we check if the event is still valid.
+             *
+             * Fire the readable event if the call sequence is not
+             * inverted. */
+            if (!invert && fe->mask & mask & AE_READABLE) {
+                fe->rfileProc(eventLoop, fd, fe->clientData, mask);
+                fired++;
+                fe = &eventLoop->events[fd]; /* Refresh in case of resize. */
+            }
+
+            /* Fire the writable event. */
+            if (fe->mask & mask & AE_WRITABLE) {
+                if (!fired || fe->wfileProc != fe->rfileProc) {
+                    fe->wfileProc(eventLoop, fd, fe->clientData, mask);
+                    fired++;
                 }
             }
-        }
 
-        /* Pass 2: Process normal priority events upto time quota */
-        monotime ustart = getMonotonicUs();
-        int quota_exceeded = 0;
-        int normal_processed = 0;
-        int deferred_count = 0;
-
-        for (j = 0; j < numevents; j++) {
-            int fd = eventLoop->fired[j].fd;
-            aeFileEvent *fe = &eventLoop->events[fd];
-            if (fe->mask != AE_NONE && fe->priority == AE_PRIORITY_NORMAL) {
-                /* Check time quota after every AE_NORMAL_EVENTS_QUOTA_BATCH (64) normal events.
-                 * Rationale: Calling getMonotonicUs() (clock_gettime) on every event processing loop
-                 * introduces noticeable vDSO/syscall overhead in 100k+ ops/sec workloads. Batching amortizes
-                 * time sampling overhead by >98% while strictly bounding event loop latency. */
-                if (!quota_exceeded && eventLoop->normal_events_quota_us > 0 &&
-                    ((normal_processed + 1) % AE_NORMAL_EVENTS_QUOTA_BATCH) == 0) {
-                    monotime now = getMonotonicUs();
-                    if ((now - ustart) >= (monotime)eventLoop->normal_events_quota_us) {
-                        quota_exceeded = 1;
-                    }
-                }
-                if (!quota_exceeded) {
-                    /* Quota not exceeded - process normal priority events */
-                    int processed_now = aeProcessEvent(eventLoop, &eventLoop->fired[j]);
-                    if (processed_now) {
-                        eventLoop->stats_normal_events_processed_total += processed_now;
-                        processed += processed_now;
-                        normal_processed += processed_now;
-                    }
-                } else {
-                    /* Quota exceeded - defer remaining normal events */
-                    deferred_count++;
+            /* If we have to invert the call, fire the readable event now
+             * after the writable one. */
+            if (invert) {
+                fe = &eventLoop->events[fd]; /* Refresh in case of resize. */
+                if ((fe->mask & mask & AE_READABLE) && (!fired || fe->wfileProc != fe->rfileProc)) {
+                    fe->rfileProc(eventLoop, fd, fe->clientData, mask);
+                    fired++;
                 }
             }
-        }
 
-        if (quota_exceeded) {
-            /* Update stats that normal priority events are deferred due to time quota */
-            eventLoop->normal_events_deferred_last_cycle = 1;
-            eventLoop->stats_normal_events_deferred_total += deferred_count;
-            eventLoop->stats_normal_events_deferred_cycles_total++;
-            eventLoop->stats_normal_events_deferred_last_reason = "time_quota_exceeded";
+            processed++;
         }
     }
     /* Check time events */
