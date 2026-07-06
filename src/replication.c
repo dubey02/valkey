@@ -41,6 +41,10 @@
 #include "connection.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
+#include "io_threads.h"
+#include "compression_stream.h"
+#include "compression_repl.h"
+#include "compression_rio.h"
 
 #include <memory.h>
 #include <sys/time.h>
@@ -84,6 +88,135 @@ ConnectionType *connTypeOfReplication(void) {
  * pair. Mostly useful for logging, since we want to log a replica using its
  * IP address and its listening port which is more clear for the user, for
  * example: "Closing connection with replica 10.1.2.3:6380". */
+
+/* Reconcile each replica's transport with the current repl-compression setting
+ * after a runtime change. A live link cannot switch between plaintext and a
+ * compressed VCS/LZ4 frame mid-stream, so a mismatched replica is dropped and
+ * reconnects to renegotiate:
+ *   - compression disabled: drop replicas still on a compressed stream;
+ *   - compression enabled:  drop online replicas that advertised the capability
+ *     but are still plaintext, so they come back compressed.
+ * Disconnect is async because we run inside the main event loop; the iteration
+ * is safe since freeClientAsync does not remove from server.replicas
+ * synchronously. Replicas still syncing are left alone: they pick up the current
+ * setting when they go online. */
+void reconcileReplicaCompression(void) {
+    listIter li;
+    listNode *ln;
+    int disconnected = 0;
+
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li))) {
+        client *replica = ln->value;
+        if (!replica->repl_data) continue;
+
+        int has_compressor = replica->repl_data->repl_compressor != NULL;
+        int mismatch;
+        if (server.repl_compression) {
+            mismatch = (replica->repl_data->repl_state == REPLICA_STATE_ONLINE &&
+                        (replica->repl_data->replica_capa & REPLICA_CAPA_COMPRESSION) && !has_compressor);
+        } else {
+            mismatch = has_compressor;
+        }
+        if (!mismatch) continue;
+
+        serverLog(LL_NOTICE, "Disconnecting replica %s to renegotiate replication compression (now %s)",
+                  replicationGetReplicaName(replica), server.repl_compression ? "enabled" : "disabled");
+        freeClientAsync(replica);
+        disconnected++;
+    }
+
+    if (disconnected > 0) {
+        serverLog(LL_NOTICE, "Disconnected %d replicas to reconcile replication compression", disconnected);
+    }
+
+    /* If we are ourselves a replica, the compression capability was negotiated
+     * with our primary at handshake time. A config change must renegotiate, so
+     * drop the upstream link; the replication cron reconnects and re-advertises
+     * capa with the new setting. */
+    if (server.primary_host) {
+        if (server.primary) {
+            serverLog(LL_NOTICE, "Disconnecting from primary to renegotiate replication compression (now %s)",
+                      server.repl_compression ? "enabled" : "disabled");
+            freeClientAsync(server.primary);
+        } else if (cancelReplicationHandshake(1)) {
+            serverLog(LL_NOTICE, "Restarting sync with primary to renegotiate replication compression (now %s)",
+                      server.repl_compression ? "enabled" : "disabled");
+        }
+    }
+}
+
+static int shouldEnableReplicaCompression(client *c) {
+    if (!server.repl_compression || !c || !c->repl_data) return 0;
+    return (c->repl_data->replica_capa & REPLICA_CAPA_COMPRESSION) != 0;
+}
+
+/* Initialize inline compression for a replica client. */
+static int replInitCompression(client *c, compressionAlgo algo, int level) {
+    if (!c || !c->repl_data) return C_ERR;
+
+    replDestroyCompression(c);
+
+    c->repl_data->repl_compressor = replCompressorCreate(algo, level);
+    if (!c->repl_data->repl_compressor) return C_ERR;
+
+    atomic_store_explicit(&c->repl_data->compression_error, 0, memory_order_relaxed);
+
+    return C_OK;
+}
+
+/* Destroy inline compression state for a replica client. Called from freeClient
+ * and on runtime config changes. */
+void replDestroyCompression(client *c) {
+    if (!c || !c->repl_data) return;
+
+    if (c->repl_data->repl_compressor) {
+        /* Ensure no IO thread is using this client */
+        waitForClientIO(c);
+
+        replCompressorDestroy(c->repl_data->repl_compressor);
+        c->repl_data->repl_compressor = NULL;
+    }
+
+    atomic_store_explicit(&c->repl_data->compression_error, 0, memory_order_relaxed);
+    c->repl_data->repl_compressed_bytes_total = 0;
+    c->repl_data->repl_uncompressed_bytes_total = 0;
+    atomic_store_explicit(&c->repl_data->repl_compression_errors, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->repl_data->repl_compression_cpu_usec, 0, memory_order_relaxed);
+}
+
+/* Initialize framed transport compression for a replica at PSYNC completion.
+ * The stream writer emits the VCS envelope lazily on its first write. */
+static int replicaInitCompressionOnPsync(client *c) {
+    /* Derive the codec from the configured mode, mirroring the RDB path. */
+    compressionAlgo algo = server.repl_compression == REPL_COMPRESSION_LZ4_STREAM ? ALGO_LZ4 : ALGO_NONE;
+    int level = 0; /* Codec default. */
+
+    serverAssert(c->io_write_state == CLIENT_IDLE);
+    if (replInitCompression(c, algo, level) != C_OK) {
+        serverLog(LL_WARNING, "Failed to initialize compression for replica %s",
+                  replicationGetReplicaName(c));
+        return C_ERR;
+    }
+
+    serverLog(LL_NOTICE, "Replication compression enabled for replica %s (algo=%s, level=%d)",
+              replicationGetReplicaName(c), compressionAlgoName(algo), level);
+    return C_OK;
+}
+
+static void replDestroyDecompression(void) {
+    if (server.repl_decompressor) {
+        replDecompressorDestroy(server.repl_decompressor);
+        server.repl_decompressor = NULL;
+    }
+}
+
+/* (Re)create the replica-side decompressor for a fresh stream. */
+static void replRefreshDecompression(void) {
+    replDestroyDecompression();
+    server.repl_decompressor = replDecompressorCreate();
+}
+
 char *replicationGetReplicaName(client *c) {
     static char buf[NET_HOST_PORT_STR_LEN];
     char ip[NET_IP_STR_LEN];
@@ -971,6 +1104,16 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         freeClientAsync(c);
         return C_OK;
     }
+
+    /* Initialize compression after +CONTINUE (plaintext) and before
+     * addReplyReplicationBacklog so backlog data goes through the compressed path. */
+    if (shouldEnableReplicaCompression(c)) {
+        if (replicaInitCompressionOnPsync(c) != C_OK) {
+            freeClientAsync(c);
+            return C_OK;
+        }
+    }
+
     psync_len = addReplyReplicationBacklog(c, psync_offset);
     serverLog(
         LL_NOTICE,
@@ -1048,8 +1191,23 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         if (socket_target)
             retval = rdbSaveToReplicasSockets(req, rdbver, rsiptr);
         else {
+            int save_flags = RDBFLAGS_REPLICATION | RDBFLAGS_KEEP_CACHE;
+            /* Compress the disk full-sync RDB only if every attaching replica is capable.
+             * Decided here, not in the generic (non-replication-aware) rdbSaveBackground;
+             * the diskless path decides the same way inside rdbSaveToReplicasSockets. */
+            int matched = 0, all_capable = 1;
+            listRewind(server.replicas, &li);
+            while ((ln = listNext(&li))) {
+                client *replica = ln->value;
+                if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
+                if (replica->repl_data->replica_req != req) continue;
+                if (replicaRdbVersion(replica) != rdbver) continue;
+                matched++;
+                if (!(replica->repl_data->replica_capa & REPLICA_CAPA_COMPRESSION)) all_capable = 0;
+            }
+            if (matched && all_capable) save_flags |= RDBFLAGS_REPL_COMPRESSED_SYNC;
             /* Keep the page cache since it'll get used soon */
-            retval = rdbSaveBackground(req, server.rdb_filename, rsiptr, RDBFLAGS_REPLICATION | RDBFLAGS_KEEP_CACHE);
+            retval = rdbSaveBackground(req, server.rdb_filename, rsiptr, save_flags);
         }
         if (server.debug_pause_after_fork) debugPauseProcess();
     } else {
@@ -1477,6 +1635,13 @@ void replconfCommand(client *c) {
                 }
             } else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_SKIP_RDB_CHECKSUM;
+            /* "compression" (REPLICA_CAPA_COMPRESSION): the replica can decode a
+             * compressed incremental replication stream. Advertised when the
+             * replica has repl-compression enabled; the primary compresses only
+             * if it also has repl-compression enabled. Optional and backward
+             * compatible: a primary that doesn't understand it just ignores it. */
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_COMPRESSION_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_COMPRESSION;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -1624,6 +1789,14 @@ int replicaPutOnline(client *replica) {
     }
     replica->repl_data->repl_state = REPLICA_STATE_ONLINE;
     replica->repl_data->repl_ack_time = server.unixtime; /* Prevent false timeout. */
+
+    /* Initialize compression for full-sync replicas going online. */
+    if (shouldEnableReplicaCompression(replica)) {
+        if (replicaInitCompressionOnPsync(replica) != C_OK) {
+            freeClientAsync(replica);
+            return 0;
+        }
+    }
 
     refreshGoodReplicasCount();
     /* Fire the replica change modules event. */
@@ -2418,6 +2591,8 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
         server.repl_down_since = 0;
         /* Send the initial ACK immediately to put this replica in online state. */
         replicationSendAck();
+        /* Initialize decompression for the incremental stream if compression is active. */
+        if (server.repl_provisional_compression) replRefreshDecompression();
     }
 
     /* Fire the primary link modules event. */
@@ -2469,6 +2644,10 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
 
 int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, int *usemark, rdbSaveInfo *rsi) {
     rio rdb;
+    rio *load_rio = &rdb;
+    decompressRio decompressor;
+    bool decompressor_initialized = false;
+    compressionAlgo stream_algo = ALGO_NONE;
     serverDb **dbarray;
     functionsLibCtx *functions_lib_ctx;
     serverDb **diskless_load_tempDb = NULL;
@@ -2511,15 +2690,47 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
     if (replicationSupportSkipRDBChecksum(conn, 1, *usemark)) rdb.flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
     int loadingFailed = 0;
+    /* If this link negotiated compression, wrap the rio in a decompressor.
+     * The stream may still be plaintext; the reader probes and falls back. */
+    if (server.repl_provisional_compression) {
+        decompressRioInitResult init_rc = rioInitWithRdbDecompression(&decompressor, &rdb, &stream_algo);
+        if (init_rc == DECOMPRESS_RIO_INIT_INCOMPATIBLE) {
+            serverLog(LL_WARNING,
+                      "Invalid or unsupported RDB stream envelope from primary. "
+                      "The primary may require a Valkey version with streaming RDB "
+                      "compression support.");
+            loadingFailed = 1;
+        } else if (init_rc == DECOMPRESS_RIO_INIT_ERROR) {
+            serverLog(LL_WARNING, "Failed to initialize RDB stream reader from primary");
+            loadingFailed = 1;
+        } else {
+            decompressor_initialized = true;
+            load_rio = (rio *)&decompressor;
+            /* The frame's own checksum replaces the RDB CRC64. */
+            if (stream_algo != ALGO_NONE) {
+                load_rio->flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
+                serverLog(LL_NOTICE, "Loading compressed RDB (algo=%s) from primary",
+                          compressionAlgoName(stream_algo));
+            }
+        }
+    }
     rdbLoadingCtx loadingCtx = {.dbarray = dbarray, .functions_lib_ctx = functions_lib_ctx};
     /* If we aren't using the swapdb method, then we want to empty the data before loading the rdb */
     int flags = RDBFLAGS_REPLICATION;
     if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB) flags |= RDBFLAGS_EMPTY_DATA;
-    int retval = rdbLoadRioWithLoadingCtxScopedRdb(&rdb, flags, rsi, &loadingCtx);
+    int retval = loadingFailed ? RDB_FAILED : rdbLoadRioWithLoadingCtxScopedRdb(load_rio, flags, rsi, &loadingCtx);
     if (retval != RDB_OK) {
         /* RDB loading failed. */
         serverLog(LL_WARNING, "Failed trying to load the PRIMARY synchronization DB "
                               "from socket, check server logs.");
+        loadingFailed = 1;
+    } else if (decompressor_initialized &&
+               (*usemark ? decompressRioValidateFrameEnd(&decompressor)
+                         : decompressRioValidateEnd(&decompressor)) != 0) {
+        /* usemark: confirm the frame closed cleanly, leaving the trailing EOF
+         * mark on the socket for the read below. size-framed: also require the
+         * bounded source to be exhausted, since no trailing marker follows. */
+        serverLog(LL_WARNING, "Compressed RDB stream from primary did not end cleanly");
         loadingFailed = 1;
     } else if (*usemark) {
         /* Verify the end mark is correct. */
@@ -2531,6 +2742,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 
     if (loadingFailed) {
         stopLoading(0);
+        if (decompressor_initialized) decompressRioFree(&decompressor);
         rioFreeConn(&rdb, NULL);
 
         if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
@@ -2586,6 +2798,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
+    if (decompressor_initialized) decompressRioFree(&decompressor);
     rioFreeConn(&rdb, NULL);
     connNonBlock(conn);
     connRecvTimeout(conn, 0);
@@ -3112,8 +3325,40 @@ static int dualChannelReplHandleHandshake(connection *conn, sds *err) {
     }
     /* Send replica listening port to primary for clarification */
     sds portstr = getReplicaPortString();
-    *err = sendCommand(conn, "REPLCONF", "capa", "eof", "rdb-only", "1", "rdb-channel", "1", "listening-port", portstr,
-                       NULL);
+    /* Advertise compression so dual-channel full sync can negotiate it. Latch
+     * the decision in provisional_compression so the decoder matches what we
+     * advertised, not a config that may change mid-stream. */
+    char *argv[11] = {"REPLCONF", "capa", "eof", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t lens[11] = {8, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0};
+    int argc = 3;
+    server.repl_provisional_compression = server.repl_compression;
+    if (server.repl_provisional_compression) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_COMPRESSION_STR;
+        lens[argc] = strlen(REPLICA_CAPA_COMPRESSION_STR);
+        argc++;
+    }
+    argv[argc] = "rdb-only";
+    lens[argc] = strlen("rdb-only");
+    argc++;
+    argv[argc] = "1";
+    lens[argc] = 1;
+    argc++;
+    argv[argc] = "rdb-channel";
+    lens[argc] = strlen("rdb-channel");
+    argc++;
+    argv[argc] = "1";
+    lens[argc] = 1;
+    argc++;
+    argv[argc] = "listening-port";
+    lens[argc] = strlen("listening-port");
+    argc++;
+    argv[argc] = portstr;
+    lens[argc] = sdslen(portstr);
+    argc++;
+    *err = sendCommandArgv(conn, argc, argv, lens);
     sdsfree(portstr);
     if (*err) {
         dualChannelServerLog(LL_WARNING, "Sending command to primary in dual channel replication handshake: %s", *err);
@@ -3425,8 +3670,15 @@ int streamReplDataBufToDb(client *c) {
         /* Read and process repl data block */
         replDataBufBlock *o = listNodeValue(cur);
         used = o->used;
+        size_t qblen_before = sdslen(c->querybuf);
         c->querybuf = sdscatlen(c->querybuf, o->buf, used);
         c->repl_data->read_reploff += used;
+        if (server.repl_decompressor &&
+            replDecompressQueryBuf(c, qblen_before) == C_ERR) {
+            serverLog(LL_WARNING, "Dual-channel replication stream decompression failure");
+            blockingOperationEnds();
+            return C_ERR;
+        }
         processInputBuffer(c);
         server.pending_repl_data.mem -= (used + sizeof(replDataBufBlock) + sizeof(listNode));
         server.pending_repl_data.len -= used;
@@ -3784,6 +4036,7 @@ int dualChannelReplMainConnRecvPsyncReply(connection *conn, sds *err) {
             serverCommunicateSystemd("STATUS=PRIMARY <-> REPLICA sync: Partial Resynchronization accepted. Ready to "
                                      "accept connections in read-write mode.\n");
         }
+        if (server.repl_provisional_compression) replRefreshDecompression();
         dualChannelSyncHandlePsync();
         return C_OK;
     }
@@ -3912,9 +4165,10 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
      * The primary will ignore capabilities it does not understand. */
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
-    int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[9] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL};
-    size_t lens[9] = {8, 4, 3, 4, 6, 0, 0, 0, 0};
+    int use_diskless_load = useDisklessLoad();
+    int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, use_diskless_load, 1);
+    char *argv[11] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t lens[11] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -3930,6 +4184,17 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = "dual-channel";
         lens[argc] = strlen("dual-channel");
+        argc++;
+    }
+    /* Capture the compression decision for this handshake so the decoder is set
+     * up based on what we advertised, not a config that may change mid-stream. */
+    server.repl_provisional_compression = server.repl_compression;
+    if (server.repl_provisional_compression) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_COMPRESSION_STR;
+        lens[argc] = strlen(REPLICA_CAPA_COMPRESSION_STR);
         argc++;
     }
     err = sendCommandArgv(conn, argc, argv, lens);
@@ -4301,6 +4566,7 @@ void syncWithPrimary(connection *conn) {
             serverCommunicateSystemd("STATUS=PRIMARY <-> REPLICA sync: Partial Resynchronization accepted. Ready to "
                                      "accept connections in read-write mode.\n");
         }
+        if (server.repl_provisional_compression) replRefreshDecompression();
         return;
     }
 
@@ -4578,6 +4844,7 @@ void replicationUnsetPrimary(void) {
      * the replicas will be able to partially resync with us, so it will be
      * a very fast reconnection. */
     disconnectReplicas();
+    replDestroyDecompression();
     server.repl_state = REPL_STATE_NONE;
 
     /* We need to make sure the new primary will start the replication stream
@@ -4636,6 +4903,11 @@ void replicationHandlePrimaryDisconnection(void) {
     }
     /* Any other repl_state means the state machine already moved on
      * (e.g. REPL_STATE_CONNECT, CONNECTING, NONE) — leave it untouched. */
+
+    /* Tear down the compressed replication decoder so a later (possibly
+     * uncompressed) primary stream isn't fed into stale frame state.
+     * Idempotent when no decoder exists. */
+    replDestroyDecompression();
 
     /* We lost connection with our primary, don't disconnect replicas yet,
      * maybe we'll be able to PSYNC with our primary later. We'll disconnect

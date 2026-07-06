@@ -36,6 +36,7 @@
 #include "rio.h"
 #include "commands.h"
 #include "allocator_defrag.h"
+#include "compression.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -451,9 +452,11 @@ typedef enum {
 #define REPLICA_CAPA_PSYNC2 (1 << 1)            /* Supports PSYNC2 protocol. */
 #define REPLICA_CAPA_DUAL_CHANNEL (1 << 2)      /* Supports dual channel replication sync */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM (1 << 3) /* Supports skipping RDB checksum for sync requests. */
+#define REPLICA_CAPA_COMPRESSION (1 << 4)       /* Supports replication compression. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
+#define REPLICA_CAPA_COMPRESSION_STR "compression"             /* Supports replication compression. */
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -597,6 +600,13 @@ typedef enum { LOG_TIMESTAMP_LEGACY = 0,
 
 typedef enum { RDB_VERSION_CHECK_STRICT = 0,
                RDB_VERSION_CHECK_RELAXED } rdb_version_check_type;
+
+typedef enum { RDB_COMPRESSION_NO = 0,
+               RDB_COMPRESSION_YES,
+               RDB_COMPRESSION_LZ4_STREAM } rdb_compression_mode;
+
+typedef enum { REPL_COMPRESSION_NO = 0,
+               REPL_COMPRESSION_LZ4_STREAM } repl_compression_mode;
 
 /* Structure representing a non-owning view of a buffer.
  * A stringRef struct does not manage the underlying memory, so its destruction
@@ -1212,6 +1222,9 @@ typedef struct ClientPubSubData {
                                       context of client side caching. */
 } ClientPubSubData;
 
+typedef struct replCompressor replCompressor;
+typedef struct replDecompressor replDecompressor;
+
 typedef struct ClientReplicationData {
     int repl_state;                      /* Replication state if this is a replica. */
     int repl_start_cmd_stream_on_ack;    /* Install replica write handler on first ACK. */
@@ -1243,6 +1256,17 @@ typedef struct ClientReplicationData {
     size_t ref_block_pos;                /* Access position of referenced buffer block,
                                            i.e. the next offset to send. */
     sds replica_nodeid;                  /* Node id in cluster mode. */
+    /* Incremental replication compression state (primary-side, per-replica) */
+    replCompressor *repl_compressor; /* Per-replica replication compressor (NULL if uncompressed). */
+    _Atomic(int) compression_error;  /* Async compression error flag.
+                                      * Set by IO thread inside writeToReplicaCompressed,
+                                      * read by main thread in postWriteToReplica.
+                                      * Atomic to make the cross-thread ordering explicit. */
+    /* Compression metrics (primary side, per-replica) */
+    long long repl_compressed_bytes_total;        /* Total compressed bytes sent (main thread only). */
+    long long repl_uncompressed_bytes_total;      /* Total raw bytes before compression (main thread only). */
+    _Atomic(long long) repl_compression_errors;   /* Compression failure count. */
+    _Atomic(long long) repl_compression_cpu_usec; /* Cumulative CPU time in compression (microseconds). */
 } ClientReplicationData;
 
 typedef struct ClientModuleData {
@@ -2046,7 +2070,12 @@ struct valkeyServer {
     struct saveparam *saveparams;         /* Save points array for RDB */
     int saveparamslen;                    /* Number of saving points */
     char *rdb_filename;                   /* Name of RDB file */
-    int rdb_compression;                  /* Use compression in RDB? */
+    int rdb_compression;                  /* RDB compression mode */
+    int repl_compression;                 /* Replication compression mode (repl_compression_mode):
+                                           * REPL_COMPRESSION_NO (default) or REPL_COMPRESSION_LZ4_STREAM. */
+    int repl_provisional_compression;     /* Replica: compression advertised on the current upstream
+                                           * handshake. Gates decompressor setup (not the live config),
+                                           * so a mid-handshake config flip cannot desync the link. */
     int rdb_checksum;                     /* Use RDB checksum? */
     int rdb_del_sync_files;               /* Remove RDB files used only for SYNC if
                                              the instance does not use persistence. */
@@ -2159,33 +2188,37 @@ struct valkeyServer {
         long long read_reploff;
         int dbid;
     } repl_provisional_primary;
-    client *cached_primary;               /* Cached primary to be reused for PSYNC. */
-    rio *loading_rio;                     /* Pointer to the rio object currently used for loading data. */
-    int repl_syncio_timeout;              /* Timeout for synchronous I/O calls */
-    int repl_state;                       /* Replication status if the instance is a replica */
-    int repl_rdb_channel_state;           /* State of the replica's rdb channel during dual-channel-replication */
-    off_t repl_transfer_size;             /* Size of RDB to read from primary during sync. */
-    off_t repl_transfer_read;             /* Amount of RDB read from primary during sync. */
-    off_t repl_transfer_last_fsync_off;   /* Offset when we fsync-ed last time. */
-    connection *repl_transfer_s;          /* Replica -> Primary SYNC connection */
-    connection *repl_rdb_transfer_s;      /* Primary FULL SYNC connection (RDB download) */
-    int repl_transfer_fd;                 /* Replica -> Primary SYNC temp file descriptor */
-    char *repl_transfer_tmpfile;          /* Replica-> Primary SYNC temp file name */
-    _Atomic(time_t) repl_transfer_lastio; /* Unix time of the latest read, for timeout */
-    int repl_serve_stale_data;            /* Serve stale data when link is down? */
-    int repl_replica_ro;                  /* Replica is read only? */
-    int repl_replica_ignore_maxmemory;    /* If true replicas do not evict. */
-    time_t repl_down_since;               /* Unix time at which link with primary went down */
-    int repl_disable_tcp_nodelay;         /* Disable TCP_NODELAY after SYNC? */
-    int repl_mptcp;                       /* Use Multipath TCP for replica on client side */
-    int replica_priority;                 /* Reported in INFO and used by Sentinel. */
-    int replica_announced;                /* If true, replica is announced by Sentinel */
-    int replica_announce_port;            /* Give the primary this listening port. */
-    char *replica_announce_ip;            /* Give the primary this ip address. */
-    int propagation_error_behavior;       /* Configures the behavior of the replica
-                                           * when it receives an error on the replication stream */
-    int repl_ignore_disk_write_error;     /* Configures whether replicas panic when unable to
-                                           * persist writes to AOF. */
+    client *cached_primary;                /* Cached primary to be reused for PSYNC. */
+    rio *loading_rio;                      /* Pointer to the rio object currently used for loading data. */
+    int repl_syncio_timeout;               /* Timeout for synchronous I/O calls */
+    int repl_state;                        /* Replication status if the instance is a replica */
+    int repl_rdb_channel_state;            /* State of the replica's rdb channel during dual-channel-replication */
+    off_t repl_transfer_size;              /* Size of RDB to read from primary during sync. */
+    off_t repl_transfer_read;              /* Amount of RDB read from primary during sync. */
+    off_t repl_transfer_last_fsync_off;    /* Offset when we fsync-ed last time. */
+    connection *repl_transfer_s;           /* Replica -> Primary SYNC connection */
+    connection *repl_rdb_transfer_s;       /* Primary FULL SYNC connection (RDB download) */
+    int repl_transfer_fd;                  /* Replica -> Primary SYNC temp file descriptor */
+    char *repl_transfer_tmpfile;           /* Replica-> Primary SYNC temp file name */
+    _Atomic(time_t) repl_transfer_lastio;  /* Unix time of the latest read, for timeout */
+    int repl_serve_stale_data;             /* Serve stale data when link is down? */
+    int repl_replica_ro;                   /* Replica is read only? */
+    int repl_replica_ignore_maxmemory;     /* If true replicas do not evict. */
+    time_t repl_down_since;                /* Unix time at which link with primary went down */
+    int repl_disable_tcp_nodelay;          /* Disable TCP_NODELAY after SYNC? */
+    int repl_mptcp;                        /* Use Multipath TCP for replica on client side */
+    int replica_priority;                  /* Reported in INFO and used by Sentinel. */
+    int replica_announced;                 /* If true, replica is announced by Sentinel */
+    int replica_announce_port;             /* Give the primary this listening port. */
+    char *replica_announce_ip;             /* Give the primary this ip address. */
+    int propagation_error_behavior;        /* Configures the behavior of the replica
+                                            * when it receives an error on the replication stream */
+    int repl_ignore_disk_write_error;      /* Configures whether replicas panic when unable to
+                                            * persist writes to AOF. */
+    replDecompressor *repl_decompressor;   /* Replica-side compressed replication decoder (direct-feed). */
+    size_t repl_decompression_errors;      /* Decompression failures (replica side). */
+    long long repl_decompression_cpu_usec; /* Cumulative μs spent in replDecompressQueryBuf. */
+    size_t repl_decompressed_bytes_total;  /* Total decompressed bytes processed (replica side). */
 
     /* The following two fields is where we store primary PSYNC replid/offset
      * while the PSYNC is in progress. At the end we'll copy the fields into
@@ -3005,6 +3038,9 @@ int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
 void flushReplicasOutputBuffers(void);
 void disconnectReplicas(void);
+void reconcileReplicaCompression(void);
+void replDestroyCompression(client *c);
+int replDecompressQueryBuf(client *c, size_t new_data_start);
 void evictClients(void);
 int listenToPort(connListener *fds);
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions);

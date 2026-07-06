@@ -5,7 +5,7 @@ proc log_file_matches {log pattern} {
     string match $pattern $content
 }
 
-start_server {tags {"repl network external:skip"}} {
+start_server {tags {"repl network external:skip" repl-compression}} {
     set slave [srv 0 client]
     set slave_host [srv 0 host]
     set slave_port [srv 0 port]
@@ -59,7 +59,7 @@ start_server {tags {"repl network external:skip"}} {
     }
 }
 
-start_server {tags {"repl external:skip"}} {
+start_server {tags {"repl external:skip" repl-compression}} {
     set A [srv 0 client]
     set A_host [srv 0 host]
     set A_port [srv 0 port]
@@ -221,7 +221,7 @@ start_server {tags {"repl external:skip"}} {
     }
 }
 
-start_server {tags {"repl external:skip"}} {
+start_server {tags {"repl external:skip" repl-compression}} {
     r set mykey foo
 
     start_server {} {
@@ -422,7 +422,7 @@ foreach mdl {no yes} dualchannel {no yes} {
     }
 }
 
-start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {tags {"repl external:skip" repl-compression} overrides {save {}}} {
     set master [srv 0 client]
     set master_host [srv 0 host]
     set master_port [srv 0 port]
@@ -879,7 +879,7 @@ proc compute_cpu_usage {start end} {
 
 
 # test diskless rdb pipe with multiple replicas, which may drop half way
-start_server {tags {"repl external:skip"} overrides {save ""}} {
+start_server {tags {"repl external:skip" repl-compression} overrides {save ""}} {
     set master [srv 0 client]
     $master config set repl-diskless-sync yes
     $master config set repl-diskless-sync-delay 5
@@ -897,7 +897,18 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
     # If running on Linux, we also measure utime/stime to detect possible I/O handling issues
     set os [catch {exec uname}]
     set measure_time [expr {$os == "Linux"} ? 1 : 0]
-    foreach all_drop {no slow fast all timeout} {
+    # The "slow", "fast", and "timeout" subcases rely on the RDB pipe transfer
+    # being slow enough to catch a replica mid-transfer for their assertions.
+    # Streaming compression shrinks the transfer so it completes too quickly to
+    # reach those points (no bug). Drop those three from the repl-compression
+    # matrix while keeping all five subcases in the normal uncompressed job.
+    # repl-compression is a top-level-only tag and these subcases share one
+    # foreach body, so this is the minimal per-subcase untag.
+    set drop_subcases {no slow fast all timeout}
+    if {[lindex [$master config get repl-compression] 1] ne {no}} {
+        set drop_subcases {no all}
+    }
+    foreach all_drop $drop_subcases {
         test "diskless $all_drop replicas drop during rdb pipe" {
             set replicas {}
             set replicas_alive {}
@@ -1101,6 +1112,9 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
     }
 }
 
+# Intentionally not tagged repl-compression: streaming compression finishes the
+# diskless RDB child too fast for get_child_pid to catch it still running, so
+# this timing test only runs in the normal uncompressed job (no bug).
 test "diskless replication child being killed is collected" {
     # when diskless master is waiting for the replica to become writable
     # it removes the read event from the rdb pipe so if the child gets killed
@@ -1459,7 +1473,7 @@ test {replica can handle EINTR if use diskless load} {
     }
 } {} {external:skip}
 
-start_server {tags {"repl" "external:skip"}} {
+start_server {tags {"repl" "external:skip" repl-compression}} {
     test "replica do not write the reply to the replication link - SYNC (_addReplyToBufferOrList)" {
         set rd [valkey_deferring_client]
         set lines [count_log_lines 0]
@@ -1541,7 +1555,7 @@ start_server {tags {"repl" "external:skip"}} {
     }
 }
 
-start_server {tags {"repl external:skip"}} {
+start_server {tags {"repl external:skip" repl-compression}} {
     set master [srv 0 client]
     set master_host [srv 0 host]
     set master_port [srv 0 port]
@@ -1629,7 +1643,7 @@ foreach dualchannel {yes no} {
     } {} {external:skip}
 }
 
-start_server {tags {"repl external:skip"}} {
+start_server {tags {"repl external:skip" repl-compression}} {
     set replica [srv 0 client]
     $replica set replica_key replica_value
 
