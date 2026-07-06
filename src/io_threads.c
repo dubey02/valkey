@@ -506,7 +506,7 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity, don't offload replica clients reads as read traffic from replica is negligible */
     if (getClientType(c) == CLIENT_TYPE_REPLICA) return C_ERR;
     /* With Lua debug client we may call connWrite directly in the main thread */
-    if (c->flag.lua_debug) return C_ERR;
+    if (c->flag.lua_debug || c->slot_migration_job) return C_ERR;
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
@@ -543,8 +543,8 @@ int trySendWriteToIOThreads(client *c) {
     if (!clientHasPendingReplies(c)) return C_ERR;
     /* For simplicity, avoid offloading non-online replicas */
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state != REPLICA_STATE_ONLINE) return C_ERR;
-    /* We can't offload debugged clients as the main-thread may read at the same time  */
-    if (c->flag.lua_debug) return C_ERR;
+    /* We can't offload debugged or slot migration clients as the main-thread may write/read at the same time  */
+    if (c->flag.lua_debug || c->slot_migration_job) return C_ERR;
 
     int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
