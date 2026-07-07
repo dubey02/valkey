@@ -173,23 +173,20 @@ static void hotkeySSAdd(hotkeySS *ss, robj *key, int dbid, int slot) {
 
 hotkeyManager *hotkeyManagerInit(int top_k) {
     hotkeyManager *m = zcalloc(sizeof(hotkeyManager));
-    m->read_ss = hotkeySSNew(top_k);
-    m->write_ss = hotkeySSNew(top_k);
+    m->ss = hotkeySSNew(top_k);
     m->window_start_us = (uint64_t)server.ustime;
     return m;
 }
 
 void hotkeyManagerFree(hotkeyManager *m) {
     if (!m) return;
-    if (m->read_ss) hotkeySSFree(m->read_ss);
-    if (m->write_ss) hotkeySSFree(m->write_ss);
+    if (m->ss) hotkeySSFree(m->ss);
     zfree(m);
 }
 
 void hotkeyManagerReset(hotkeyManager *m) {
     if (!m) return;
-    if (m->read_ss) hotkeySSReset(m->read_ss);
-    if (m->write_ss) hotkeySSReset(m->write_ss);
+    if (m->ss) hotkeySSReset(m->ss);
     m->window_start_us = (uint64_t)server.ustime;
 }
 
@@ -214,11 +211,9 @@ static void hotkeyManagerRotateIfDue(hotkeyManager *m, uint64_t now_us) {
      * rotating `windows` times: any rotation past the second is a no-op on an
      * already-empty summary. Capping at two keeps this O(K) instead of
      * O(elapsed / window) after a long idle gap. */
-    hotkeySSRotate(m->read_ss);
-    hotkeySSRotate(m->write_ss);
+    hotkeySSRotate(m->ss);
     if (windows >= 2) {
-        hotkeySSRotate(m->read_ss);
-        hotkeySSRotate(m->write_ss);
+        hotkeySSRotate(m->ss);
     }
     m->window_start_us += windows * window_us;
 }
@@ -286,15 +281,13 @@ static void hotkeySSInvalidateDb(hotkeySS *ss, int dbid) {
 void hotkeyPurgeSlot(int slot) {
     hotkeyManager *m = server.hotkey_manager;
     if (!m) return;
-    hotkeySSInvalidateSlot(m->read_ss, slot);
-    hotkeySSInvalidateSlot(m->write_ss, slot);
+    hotkeySSInvalidateSlot(m->ss, slot);
 }
 
 void hotkeyPurgeDb(int dbid) {
     hotkeyManager *m = server.hotkey_manager;
     if (!m) return;
-    hotkeySSInvalidateDb(m->read_ss, dbid);
-    hotkeySSInvalidateDb(m->write_ss, dbid);
+    hotkeySSInvalidateDb(m->ss, dbid);
 }
 
 /* Note: RENAME / MOVE / SWAPDB are intentionally NOT re-attributed. An entry is
@@ -310,20 +303,13 @@ void hotkeyPurgeDb(int dbid) {
  * Per-access detection hooks
  * ==========================================================================*/
 
-void readHotKeyDetection(robj *key, int slot, int dbid) {
+/* Record one sampled access (read or write) into the single combined summary. */
+void hotKeyDetection(robj *key, int slot, int dbid) {
     hotkeyManager *m = server.hotkey_manager;
     if (!m || !key) return;
     server.hotkey_runtime_total_sampled++;
     hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
-    hotkeySSAdd(m->read_ss, key, dbid, slot);
-}
-
-void writeHotKeyDetection(robj *key, int slot, int dbid) {
-    hotkeyManager *m = server.hotkey_manager;
-    if (!m || !key) return;
-    server.hotkey_runtime_total_sampled++;
-    hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
-    hotkeySSAdd(m->write_ss, key, dbid, slot);
+    hotkeySSAdd(m->ss, key, dbid, slot);
 }
 
 /* ===========================================================================
@@ -333,7 +319,6 @@ void writeHotKeyDetection(robj *key, int slot, int dbid) {
 typedef struct {
     sds key;
     uint64_t qps;
-    int is_read;
     int dbid;
     int slot;
 } hotkeyCollected;
@@ -360,13 +345,12 @@ static uint64_t hotkeyEstimateQPS(uint64_t count, uint64_t error) {
 }
 
 /* Collect the frozen (last completed window) entries of a summary. */
-static int hotkeyCollectFromSS(hotkeySS *ss, hotkeyCollected *arr, int n, int is_read) {
+static int hotkeyCollectFromSS(hotkeySS *ss, hotkeyCollected *arr, int n) {
     if (!ss) return n;
     for (int j = 0; j < ss->frozen_size; j++) {
         if (!ss->frozen[j].key) continue;
         arr[n].key = ss->frozen[j].key;
         arr[n].qps = hotkeyEstimateQPS(ss->frozen[j].count, ss->frozen[j].error);
-        arr[n].is_read = is_read;
         arr[n].dbid = ss->frozen[j].dbid;
         arr[n].slot = ss->frozen[j].slot;
         n++;
@@ -389,41 +373,14 @@ void hotkeysGetCommand(client *c) {
      * completed window. */
     hotkeyManagerRotateIfDue(m, (uint64_t)server.ustime);
 
-    int filter_type = -1;
-    int i = 2;
-    while (i < c->argc) {
-        if (!strcasecmp(objectGetVal(c->argv[i]), "TYPE") && i + 1 < c->argc) {
-            char *t = objectGetVal(c->argv[i + 1]);
-            if (!strcasecmp(t, "read"))
-                filter_type = 1;
-            else if (!strcasecmp(t, "write"))
-                filter_type = 0;
-            else if (!strcasecmp(t, "all"))
-                filter_type = -1;
-            else {
-                addReplyError(c, "Invalid type. Use 'read', 'write', or 'all'");
-                return;
-            }
-            i += 2;
-        } else {
-            addReplyError(c, "Syntax error. Usage: HOTKEYS GET [TYPE {read|write|all}]");
-            return;
-        }
-    }
-
-    int cap = 0;
-    if (filter_type != 0 && m->read_ss) cap += m->read_ss->frozen_size;
-    if (filter_type != 1 && m->write_ss) cap += m->write_ss->frozen_size;
-
+    int cap = m->ss ? m->ss->frozen_size : 0;
     if (cap == 0) {
         addReplyArrayLen(c, 0);
         return;
     }
 
     hotkeyCollected *arr = zmalloc(cap * sizeof(hotkeyCollected));
-    int n = 0;
-    if (filter_type != 0) n = hotkeyCollectFromSS(m->read_ss, arr, n, 1);
-    if (filter_type != 1) n = hotkeyCollectFromSS(m->write_ss, arr, n, 0);
+    int n = hotkeyCollectFromSS(m->ss, arr, 0);
 
     if (n == 0) {
         zfree(arr);
@@ -436,11 +393,9 @@ void hotkeysGetCommand(client *c) {
     int limit = n < server.hotkey_top_k ? n : server.hotkey_top_k;
     addReplyArrayLen(c, limit);
     for (int j = 0; j < limit; j++) {
-        addReplyArrayLen(c, 10);
+        addReplyArrayLen(c, 8);
         addReplyBulkCString(c, "key");
         addReplyBulkCBuffer(c, arr[j].key, sdslen(arr[j].key));
-        addReplyBulkCString(c, "type");
-        addReplyBulkCString(c, arr[j].is_read ? "read" : "write");
         addReplyBulkCString(c, "db");
         addReplyLongLong(c, arr[j].dbid);
         addReplyBulkCString(c, "slot");

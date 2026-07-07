@@ -142,11 +142,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
      * hot key statistics will be performed. */
     if (server.hotkey_sampling_percentage > 0 && hotkeyFromRealClient() && bernoulliSampleHit(server.hotkey_sampling_percentage)) {
         int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
-        if (flags & LOOKUP_WRITE) {
-            writeHotKeyDetection(key, hotkey_slot, db->id);
-        } else {
-            readHotKeyDetection(key, hotkey_slot, db->id);
-        }
+        hotKeyDetection(key, hotkey_slot, db->id);
     }
 
     return val;
@@ -509,7 +505,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         if (server.hotkey_sampling_percentage > 0 && hotkeyDeleteFromClient(flags) &&
             bernoulliSampleHit(server.hotkey_sampling_percentage)) {
             int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
-            writeHotKeyDetection(key, hotkey_slot, db->id);
+            hotKeyDetection(key, hotkey_slot, db->id);
         }
         robj *val = *ref;
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we

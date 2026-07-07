@@ -1749,10 +1749,9 @@ typedef struct {
     int frozen_size;        /* Frozen entries */
 } hotkeySS;
 
-/* Hotkey manager: one Space-Saving summary per access type */
+/* Hotkey manager: a single combined Space-Saving access summary */
 typedef struct {
-    hotkeySS *read_ss;
-    hotkeySS *write_ss;
+    hotkeySS *ss;             /* Combined read + write access summary */
     uint64_t window_start_us; /* Monotonic start of the current (open) window */
 } hotkeyManager;
 
@@ -4295,8 +4294,7 @@ void hotkeyManagerReset(hotkeyManager *manager);
 void hotkeyPurgeAll(void);
 void hotkeyPurgeSlot(int slot);
 void hotkeyPurgeDb(int dbid);
-void writeHotKeyDetection(robj *key, int slot, int dbid);
-void readHotKeyDetection(robj *key, int slot, int dbid);
+void hotKeyDetection(robj *key, int slot, int dbid);
 
 /* Helper functions for getting database id args from argv, argc */
 int *selectDbIdArgs(robj **argv, int argc, int *count);

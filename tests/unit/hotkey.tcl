@@ -4,10 +4,10 @@ start_server {tags {"hotkey"}} {
     # window can split, or a too-long wait empties the snapshot), poll GET until
     # the accessed window has been frozen, capturing the first non-empty result
     # so we never overshoot into the emptied next window.
-    proc hk_wait_hotkeys {args} {
+    proc hk_wait_hotkeys {} {
         global _hk
         wait_for_condition 50 100 {
-            [llength [set _hk [r hotkeys get {*}$args]]] > 0
+            [llength [set _hk [r hotkeys get]]] > 0
         } else {
             fail "no hot keys reported within the timeout"
         }
@@ -25,10 +25,6 @@ start_server {tags {"hotkey"}} {
         r hotkeys reset
         set all_hotkeys [r hotkeys get]
         assert_equal [llength $all_hotkeys] 0
-        set read_hotkeys [r hotkeys get TYPE read]
-        assert_equal [llength $read_hotkeys] 0
-        set write_hotkeys [r hotkeys get TYPE write]
-        assert_equal [llength $write_hotkeys] 0
     }
 
     test "Generate hot keys through repeated access" {
@@ -45,47 +41,32 @@ start_server {tags {"hotkey"}} {
         set all_hotkeys [hk_wait_hotkeys]
         assert {[llength $all_hotkeys] > 0}
 
-        # Verify 10-field reply (key, type, db, slot, qps)
+        # Verify the 8-field reply shape: key <name> db <db> slot <slot> qps <qps>
         set first [lindex $all_hotkeys 0]
-        assert_equal [llength $first] 10
+        assert_equal [llength $first] 8
         assert_equal [lindex $first 0] "key"
-        assert_equal [lindex $first 2] "type"
-        assert_equal [lindex $first 4] "db"
-        assert_equal [lindex $first 6] "slot"
-        assert_equal [lindex $first 8] "qps"
+        assert_equal [lindex $first 2] "db"
+        assert_equal [lindex $first 4] "slot"
+        assert_equal [lindex $first 6] "qps"
     }
 
-    test "HOTKEYS GET with TYPE filter" {
+    test "Reads and writes share one combined summary" {
         r hotkeys reset
         r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
-        r set "type_filter_key" "val"
+        r set "combined_key" "val"
         for {set i 0} {$i < 300} {incr i} {
-            r get "type_filter_key"
-            r set "type_filter_key" "val_$i"
+            r get "combined_key"
+            r set "combined_key" "val_$i"
         }
 
-        # Wait until a completed window holds both a read and a write entry.
-        wait_for_condition 50 100 {
-            [llength [r hotkeys get TYPE read]] > 0 && [llength [r hotkeys get TYPE write]] > 0
-        } else {
-            fail "read/write hot keys not reported within the timeout"
-        }
-        set read_hotkeys [r hotkeys get TYPE read]
-        set write_hotkeys [r hotkeys get TYPE write]
-        set all_hotkeys [r hotkeys get TYPE all]
-
-        assert {[llength $read_hotkeys] > 0}
-        assert {[llength $write_hotkeys] > 0}
-        assert_equal [llength $all_hotkeys] [expr {[llength $read_hotkeys] + [llength $write_hotkeys]}]
-
-        foreach entry $read_hotkeys {
-            assert_equal [lindex $entry 3] "read"
-        }
-        foreach entry $write_hotkeys {
-            assert_equal [lindex $entry 3] "write"
-        }
+        set hotkeys [hk_wait_hotkeys]
+        assert {[llength $hotkeys] > 0}
+        # The key appears once (a single summary), not split by access type.
+        set names {}
+        foreach e $hotkeys { lappend names [lindex $e 1] }
+        assert_equal [llength [lsearch -all $names "combined_key"]] 1
     }
 
     test "HOTKEYS RESET clears all statistics" {
@@ -120,11 +101,7 @@ start_server {tags {"hotkey"}} {
 
     test "Invalid HOTKEYS command syntax" {
         catch {r hotkeys invalid} err
-        assert_match "*unknown*subcommand*" $err
-        catch {r hotkeys get TYPE invalid} err
-        assert_match "*Invalid type*" $err
-        catch {r hotkeys get INVALID param} err
-        assert_match "*Syntax error*" $err
+        assert_match "*nknown*subcommand*" $err
         catch {r hotkeys} err
         assert_match "*wrong number of arguments*" $err
     }
@@ -170,17 +147,8 @@ start_server {tags {"hotkey"}} {
             r get "super_hot_read"
         }
 
-        wait_for_condition 50 100 {
-            [llength [r hotkeys get TYPE read]] > 0 && [llength [r hotkeys get TYPE write]] > 0
-        } else {
-            fail "read/write hot keys not reported within the timeout"
-        }
-        set all_hotkeys [r hotkeys get]
-        set read_hotkeys [r hotkeys get TYPE read]
-        set write_hotkeys [r hotkeys get TYPE write]
+        set all_hotkeys [hk_wait_hotkeys]
         assert {[llength $all_hotkeys] > 0}
-        assert {[llength $read_hotkeys] > 0}
-        assert {[llength $write_hotkeys] > 0}
     }
 
     test "HOTKEYS GET returns sorted by QPS descending" {
@@ -201,13 +169,13 @@ start_server {tags {"hotkey"}} {
         for {set i 0} {$i < 1000} {incr i} { r get "high_freq" }
         r exec
 
-        set hotkeys [hk_wait_hotkeys TYPE read]
+        set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] >= 2}
 
-        # QPS is at field index 9
-        set prev_qps [lindex [lindex $hotkeys 0] 9]
+        # QPS is at field index 7
+        set prev_qps [lindex [lindex $hotkeys 0] 7]
         for {set i 1} {$i < [llength $hotkeys]} {incr i} {
-            set cur_qps [lindex [lindex $hotkeys $i] 9]
+            set cur_qps [lindex [lindex $hotkeys $i] 7]
             assert {$prev_qps >= $cur_qps}
             set prev_qps $cur_qps
         }
@@ -241,9 +209,9 @@ start_server {tags {"hotkey"}} {
         set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
-        assert_equal [lindex $first 4] "db"
+        assert_equal [lindex $first 2] "db"
         # Tests run against a non-zero default DB; just assert the field is an int.
-        assert {[string is integer [lindex $first 5]]}
+        assert {[string is integer [lindex $first 3]]}
     }
 
     test "FLUSHALL purges all hotkey state" {
@@ -323,13 +291,13 @@ start_server {tags {"hotkey"}} {
         r set "qps_key" "val"
         for {set i 0} {$i < 400} {incr i} { r get "qps_key" }
 
-        set hotkeys [hk_wait_hotkeys TYPE read]
+        set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] > 0}
         set first [lindex $hotkeys 0]
         assert_equal [lindex $first 1] "qps_key"
         # QPS is count over the last completed window; assert a sane positive
         # value rather than an exact figure (sampling-boundary noise applies).
-        set qps [lindex $first 9]
+        set qps [lindex $first 7]
         assert {$qps > 0}
     }
 
@@ -343,13 +311,13 @@ start_server {tags {"hotkey"}} {
         for {set i 0} {$i < 200} {incr i} { r get "fading_key" }
 
         # The key is reportable once its window completes.
-        set before [hk_wait_hotkeys TYPE read]
+        set before [hk_wait_hotkeys]
         assert {[llength $before] > 0}
 
         # Two full windows elapse with no access. The live window freezes empty,
         # replacing the previous (hot) snapshot.
         after 2200
-        set after_idle [r hotkeys get TYPE read]
+        set after_idle [r hotkeys get]
         assert_equal [llength $after_idle] 0
     }
 
@@ -368,7 +336,7 @@ start_server {tags {"hotkey"}} {
         for {set i 0} {$i < 1000} {incr i} { r get "hot_key" }
         r exec
 
-        set hotkeys [hk_wait_hotkeys TYPE read]
+        set hotkeys [hk_wait_hotkeys]
         assert {[llength $hotkeys] <= 3}
         assert {[llength $hotkeys] > 0}
 
