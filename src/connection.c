@@ -182,15 +182,12 @@ void connSetPriority(connection *conn, int priority) {
     conn->priority = priority;
     if (conn->fd != -1 && server.el && server.hp_el) {
         if (priority == CONN_PRIORITY_HIGH && old_priority != CONN_PRIORITY_HIGH) {
-            if (conn->read_handler) {
-                aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
-            }
-            if (conn->write_handler) {
-                aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
-            }
-        } else if (priority != CONN_PRIORITY_HIGH && old_priority == CONN_PRIORITY_HIGH) {
+            /* Query the actual registered events in the main loop and mirror them */
+            int mask = aeGetFileEvents(server.el, conn->fd);
+            if (mask & AE_READABLE) aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
+            if (mask & AE_WRITABLE) aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
+        } else if (priority != CONN_PRIORITY_HIGH && old_priority == CONN_PRIORITY_HIGH)
             aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE | AE_WRITABLE);
-        }
     }
 }
 
