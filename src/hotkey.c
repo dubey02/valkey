@@ -1,3 +1,9 @@
+/*
+ * Copyright Valkey Contributors.
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+ 
 #include "server.h"
 
 /* ---------------------------------------------------------------------------
@@ -291,6 +297,15 @@ void hotkeyPurgeDb(int dbid) {
     hotkeySSInvalidateDb(m->write_ss, dbid);
 }
 
+/* Note: RENAME / MOVE / SWAPDB are intentionally NOT re-attributed. An entry is
+ * keyed by (key name, db), so after one of these commands a tracked entry keeps
+ * its old identity and may briefly be reported under the pre-command name/db.
+ * This is accepted for simplicity: the stale entry is harmless and ages out
+ * with the window — it stops accruing new hits immediately and disappears once
+ * the window rotates (from the live window on the next rotation, from the
+ * frozen snapshot one rotation later), so it lingers at most for the reporting
+ * window. */
+
 /* ===========================================================================
  * Per-access detection hooks
  * ==========================================================================*/
@@ -336,10 +351,10 @@ static int hotkeyCollectedCmpDesc(const void *a, const void *b) {
  *   qps = (count - error/2) * (100 / sampling_ratio) / window_seconds
  * Computed with integer arithmetic (the *2 keeps the error/2 exact). */
 static uint64_t hotkeyEstimateQPS(uint64_t count, uint64_t error) {
-    if (server.hotkey_sampling_ratio <= 0 || server.hotkey_window_seconds <= 0) return 0;
+    if (server.hotkey_sampling_percentage <= 0 || server.hotkey_window_seconds <= 0) return 0;
     /* midpoint*2 = 2*count - error (error <= count, so this is >= count >= 0). */
     uint64_t num = (2 * count - error) * 100;
-    uint64_t den = 2ULL * (uint64_t)server.hotkey_sampling_ratio * (uint64_t)server.hotkey_window_seconds;
+    uint64_t den = 2ULL * (uint64_t)server.hotkey_sampling_percentage * (uint64_t)server.hotkey_window_seconds;
     if (den == 0) return 0;
     return (num + den / 2) / den; /* rounded to nearest */
 }
@@ -360,7 +375,7 @@ static int hotkeyCollectFromSS(hotkeySS *ss, hotkeyCollected *arr, int n, int is
 }
 
 void hotkeysGetCommand(client *c) {
-    if (!server.hotkey_enabled) {
+    if (server.hotkey_sampling_percentage <= 0) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
@@ -437,7 +452,7 @@ void hotkeysGetCommand(client *c) {
 }
 
 void hotkeysResetCommand(client *c) {
-    if (!server.hotkey_enabled) {
+    if (server.hotkey_sampling_percentage <= 0) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
@@ -464,9 +479,9 @@ void hotkeysCommand(client *c) {
  * Config callbacks
  * ==========================================================================*/
 
-int hotKeyEnabledCallback(const char **err) {
+int hotKeySamplingCallback(const char **err) {
     UNUSED(err);
-    if (server.hotkey_enabled) {
+    if (server.hotkey_sampling_percentage > 0) {
         if (!server.hotkey_manager)
             server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
     } else {
@@ -480,7 +495,7 @@ int hotKeyEnabledCallback(const char **err) {
 
 int hotKeyTopKCallback(const char **err) {
     UNUSED(err);
-    if (!server.hotkey_enabled) return 1;
+    if (server.hotkey_sampling_percentage <= 0) return 1;
     /* Recreate the manager with the new K. */
     if (server.hotkey_manager) {
         hotkeyManagerFree(server.hotkey_manager);

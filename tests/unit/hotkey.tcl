@@ -15,10 +15,10 @@ start_server {tags {"hotkey"}} {
     }
 
     test "Enable hotkey functionality" {
-        r config set hotkey-enabled yes
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-window-seconds 1
-        set hotkey_status [r config get hotkey-enabled]
-        assert_equal [lindex $hotkey_status 1] "yes"
+        set hotkey_status [r config get hotkey-sampling-percentage]
+        assert_equal [lindex $hotkey_status 1] "100"
     }
 
     test "HOTKEYS GET returns empty when no hot keys" {
@@ -33,7 +33,7 @@ start_server {tags {"hotkey"}} {
 
     test "Generate hot keys through repeated access" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "hot_read_key" "value"
@@ -57,7 +57,7 @@ start_server {tags {"hotkey"}} {
 
     test "HOTKEYS GET with TYPE filter" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "type_filter_key" "val"
@@ -97,7 +97,7 @@ start_server {tags {"hotkey"}} {
 
     test "Hotkey detection with different data types" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "hot_string" "value"
@@ -120,7 +120,7 @@ start_server {tags {"hotkey"}} {
 
     test "Invalid HOTKEYS command syntax" {
         catch {r hotkeys invalid} err
-        assert_match "*nknown*subcommand*" $err
+        assert_match "*unknown*subcommand*" $err
         catch {r hotkeys get TYPE invalid} err
         assert_match "*Invalid type*" $err
         catch {r hotkeys get INVALID param} err
@@ -130,8 +130,8 @@ start_server {tags {"hotkey"}} {
     }
 
     test "Hotkey configuration parameters" {
-        r config set hotkey-sampling-ratio 50
-        assert_equal [lindex [r config get hotkey-sampling-ratio] 1] "50"
+        r config set hotkey-sampling-percentage 50
+        assert_equal [lindex [r config get hotkey-sampling-percentage] 1] "50"
 
         r config set hotkey-top-k 8
         assert_equal [lindex [r config get hotkey-top-k] 1] "8"
@@ -140,14 +140,14 @@ start_server {tags {"hotkey"}} {
         assert_equal [lindex [r config get hotkey-window-seconds] 1] "2"
 
         # Restore defaults for subsequent tests
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
         r config set hotkey-window-seconds 1
     }
 
     test "Disable hotkey functionality" {
-        r config set hotkey-enabled no
-        assert_equal [lindex [r config get hotkey-enabled] 1] "no"
+        r config set hotkey-sampling-percentage 0
+        assert_equal [lindex [r config get hotkey-sampling-percentage] 1] "0"
         catch {r hotkeys get} err
         assert_match "*Hotkey detection is disabled*" $err
         catch {r hotkeys reset} err
@@ -155,14 +155,14 @@ start_server {tags {"hotkey"}} {
     }
 
     test "Re-enable hotkey functionality" {
-        r config set hotkey-enabled yes
-        assert_equal [lindex [r config get hotkey-enabled] 1] "yes"
+        r config set hotkey-sampling-percentage 100
+        assert_equal [lindex [r config get hotkey-sampling-percentage] 1] "100"
         assert_equal [r hotkeys reset] "OK"
     }
 
     test "Hotkey detection with high frequency access" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         for {set i 1} {$i <= 300} {incr i} {
@@ -185,7 +185,7 @@ start_server {tags {"hotkey"}} {
 
     test "HOTKEYS GET returns sorted by QPS descending" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "low_freq" "val"
@@ -215,7 +215,7 @@ start_server {tags {"hotkey"}} {
 
     test "HOTKEYS GET limits results to top-k" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 3
 
         r multi
@@ -232,7 +232,7 @@ start_server {tags {"hotkey"}} {
 
     test "Hotkey entries include db field" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "db_field_key" "val"
@@ -248,7 +248,7 @@ start_server {tags {"hotkey"}} {
 
     test "FLUSHALL purges all hotkey state" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         r set "flush_key" "val"
@@ -265,7 +265,7 @@ start_server {tags {"hotkey"}} {
 
     test "Test memory cleanup on manager recreation" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         for {set i 1} {$i <= 10} {incr i} {
@@ -277,17 +277,17 @@ start_server {tags {"hotkey"}} {
         set hotkeys_before [hk_wait_hotkeys]
         assert {[llength $hotkeys_before] > 0}
 
-        r config set hotkey-enabled no
-        r config set hotkey-enabled yes
+        r config set hotkey-sampling-percentage 0
+        r config set hotkey-sampling-percentage 100
         set hotkeys_after [r hotkeys get]
         assert_equal [llength $hotkeys_after] 0
         assert_equal [r ping] "PONG"
     }
 
     test "Test hotkey runtime metrics" {
-        r config set hotkey-enabled yes
+        r config set hotkey-sampling-percentage 100
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
 
         set info_before [r info hotkey]
@@ -316,7 +316,7 @@ start_server {tags {"hotkey"}} {
 
     test "QPS reported as a positive rate over the window" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
         r config set hotkey-window-seconds 1
 
@@ -335,7 +335,7 @@ start_server {tags {"hotkey"}} {
 
     test "Cold keys drop after a completed idle window" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 16
         r config set hotkey-window-seconds 1
 
@@ -355,7 +355,7 @@ start_server {tags {"hotkey"}} {
 
     test "Max top-k tracks the hottest keys" {
         r hotkeys reset
-        r config set hotkey-sampling-ratio 100
+        r config set hotkey-sampling-percentage 100
         r config set hotkey-top-k 3
 
         r set "cold_key" "val"

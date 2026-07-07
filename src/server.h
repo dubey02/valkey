@@ -2425,8 +2425,7 @@ struct valkeyServer {
     char *debug_context; /* A free-form string that has no impact on server except being included in a crash report. */
 
     /* Hotkey parameters */
-    int hotkey_enabled;                              /* Globally control the enabling / disabling of the hot key detection function. */
-    int hotkey_sampling_ratio;                       /* The ratio of hotkey sampling. */
+    int hotkey_sampling_percentage;                  /* Percentage (0-100) of key accesses sampled for hot-key detection; 0 disables it. */
     int hotkey_top_k;                                /* Number of top keys to track per type (Space-Saving K). */
     int hotkey_window_seconds;                       /* Length of the QPS accounting window in seconds. */
     unsigned long long hotkey_runtime_total_sampled; /* Total number of sampled keys */
@@ -4288,7 +4287,7 @@ void hotkeysGetCommand(client *c);
 void hotkeysResetCommand(client *c);
 
 /* Hotkey */
-int hotKeyEnabledCallback(const char **err);
+int hotKeySamplingCallback(const char **err);
 int hotKeyTopKCallback(const char **err);
 hotkeyManager *hotkeyManagerInit(int top_k);
 void hotkeyManagerFree(hotkeyManager *manager);

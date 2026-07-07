@@ -1,9 +1,9 @@
 {
     "GET": {
-        "summary": "Get the hottest keys ranked by decayed access rate",
+        "summary": "Get the hottest keys from the last completed window, ordered by estimated QPS descending",
         "complexity": "O(N) where N is the number of hot keys in the history",
         "group": "server",
-        "since": "9.0.0",
+        "since": "10.0.0",
         "arity": -2,
         "function": "hotkeysGetCommand",
         "command_flags": [
