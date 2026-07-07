@@ -59,6 +59,7 @@ ssize_t syncWrite(int fd, char *ptr, ssize_t size, long long timeout) {
          * is actually writable. At worst we get EAGAIN. */
         nwritten = write(fd, ptr, size);
         if (nwritten == -1) {
+            if (errno == EINTR) continue;
             if (errno != EAGAIN) return -1;
         } else {
             ptr += nwritten;
@@ -99,6 +100,7 @@ ssize_t syncRead(int fd, char *ptr, ssize_t size, long long timeout) {
             return -1;
         }
         if (nread == -1) {
+            if (errno == EINTR) continue;
             if (errno != EAGAIN) return -1;
         } else {
             ptr += nread;

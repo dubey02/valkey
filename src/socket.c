@@ -305,7 +305,12 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
             conn->state = CONN_STATE_CONNECTED;
         }
 
-        if (!conn->write_handler) aeDeleteFileEvent(server.el, conn->fd, AE_WRITABLE);
+        if (!conn->write_handler) {
+            aeDeleteFileEvent(server.el, conn->fd, AE_WRITABLE);
+            if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
+                aeDeleteFileEvent(server.hp_el, conn->fd, AE_WRITABLE);
+            }
+        }
 
         if (!callHandler(conn, conn->conn_handler)) return;
         conn->conn_handler = NULL;
