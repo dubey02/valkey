@@ -117,14 +117,9 @@ static int connSocketConnect(connection *conn,
     conn->state = CONN_STATE_CONNECTING;
 
     conn->conn_handler = connect_handler;
-    if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR) {
+    aeEventLoop *el = connGetEventLoop(conn);
+    if (aeCreateFileEvent(el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
         goto error;
-    }
-    if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-        if (aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR) {
-            goto error;
-        }
-    }
 
     return C_OK;
 
@@ -149,10 +144,7 @@ static void connSocketShutdown(connection *conn) {
 /* Close the connection and free resources. */
 static void connSocketClose(connection *conn) {
     if (conn->fd != -1) {
-        aeDeleteFileEvent(server.el, conn->fd, AE_READABLE | AE_WRITABLE);
-        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE | AE_WRITABLE);
-        }
+        aeDeleteFileEvent(connGetEventLoop(conn), conn->fd, AE_READABLE | AE_WRITABLE);
         close(conn->fd);
         conn->fd = -1;
     }
@@ -248,19 +240,11 @@ static int connSocketSetWriteHandler(connection *conn, ConnectionCallbackFunc fu
         conn->flags |= CONN_FLAG_WRITE_BARRIER;
     else
         conn->flags &= ~CONN_FLAG_WRITE_BARRIER;
-    if (!conn->write_handler) {
-        aeDeleteFileEvent(server.el, conn->fd, AE_WRITABLE);
-        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-            aeDeleteFileEvent(server.hp_el, conn->fd, AE_WRITABLE);
-        }
-    } else {
-        if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
-            return C_ERR;
-        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-            if (aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
-                return C_ERR;
-        }
-    }
+    aeEventLoop *el = connGetEventLoop(conn);
+    if (!conn->write_handler)
+        aeDeleteFileEvent(el, conn->fd, AE_WRITABLE);
+    else if (aeCreateFileEvent(el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn) == AE_ERR)
+        return C_ERR;
     return C_OK;
 }
 
@@ -271,19 +255,11 @@ static int connSocketSetReadHandler(connection *conn, ConnectionCallbackFunc fun
     if (func == conn->read_handler) return C_OK;
 
     conn->read_handler = func;
-    if (!conn->read_handler) {
-        aeDeleteFileEvent(server.el, conn->fd, AE_READABLE);
-        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE);
-        }
-    } else {
-        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR)
-            return C_ERR;
-        if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-            if (aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR)
-                return C_ERR;
-        }
-    }
+    aeEventLoop *el = connGetEventLoop(conn);
+    if (!conn->read_handler)
+        aeDeleteFileEvent(el, conn->fd, AE_READABLE);
+    else if (aeCreateFileEvent(el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR)
+        return C_ERR;
     return C_OK;
 }
 
@@ -305,12 +281,8 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
             conn->state = CONN_STATE_CONNECTED;
         }
 
-        if (!conn->write_handler) {
-            aeDeleteFileEvent(server.el, conn->fd, AE_WRITABLE);
-            if (connGetPriority(conn) == CONN_PRIORITY_HIGH) {
-                aeDeleteFileEvent(server.hp_el, conn->fd, AE_WRITABLE);
-            }
-        }
+        if (!conn->write_handler)
+            aeDeleteFileEvent(el, conn->fd, AE_WRITABLE);
 
         if (!callHandler(conn, conn->conn_handler)) return;
         conn->conn_handler = NULL;

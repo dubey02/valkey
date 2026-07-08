@@ -147,5 +147,9 @@ int aePoll(aeEventLoop *eventLoop, struct timeval *tvp);
 int aeGetSetSize(aeEventLoop *eventLoop);
 int aeResizeSetSize(aeEventLoop *eventLoop, int setsize);
 void aeSetDontWait(aeEventLoop *eventLoop, int noWait);
+/* Link a high-priority event loop to a main event loop for nested polling. */
+void aeLinkHighPriorityEventLoop(aeEventLoop *eventLoop, aeEventLoop *hp_event_loop);
+/* Get the underlying poll file descriptor of the event loop. */
+int aeGetPollFd(aeEventLoop *eventLoop);
 
 #endif

@@ -181,3 +181,8 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
 static char *aeApiName(void) {
     return "kqueue";
 }
+
+static int aeApiGetPollFd(aeEventLoop *eventLoop) {
+    aeApiState *state = eventLoop->apidata;
+    return state->kqfd;
+}

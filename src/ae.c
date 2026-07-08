@@ -589,3 +589,25 @@ void aeSetPollProtect(aeEventLoop *eventLoop, int protect) {
         eventLoop->flags &= ~AE_PROTECT_POLL;
     }
 }
+
+/* Event handler for the nested high-priority event loop poll descriptor. */
+static void hpEventLoopHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
+    UNUSED(el);
+    UNUSED(fd);
+    UNUSED(mask);
+    aeEventLoop *hp_el = privdata;
+    aeProcessEvents(hp_el, AE_FILE_EVENTS | AE_DONT_WAIT);
+}
+
+/* Link a high-priority event loop to a main event loop. */
+void aeLinkHighPriorityEventLoop(aeEventLoop *eventLoop, aeEventLoop *hp_event_loop) {
+    eventLoop->hp_event_loop = hp_event_loop;
+    int hp_fd = aeGetPollFd(hp_event_loop);
+    if (hp_fd != -1)
+        aeCreateFileEvent(eventLoop, hp_fd, AE_READABLE, hpEventLoopHandler, hp_event_loop);
+}
+
+/* Get the underlying poll file descriptor of the event loop. */
+int aeGetPollFd(aeEventLoop *eventLoop) {
+    return aeApiGetPollFd(eventLoop);
+}

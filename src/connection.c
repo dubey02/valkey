@@ -173,25 +173,30 @@ void connSetPriority(connection *conn, int priority) {
     if (!conn) return;
     if (conn->priority == priority) return;
 
-    /* If the file descriptor is already created, update the event loop
-     * where the file descriptor is registered (example: for replicas)
-     * If the file descriptor is not created, update the priority metadata.
-     * Example: Transport-specific read/write handlers (TCP/TLS) will use
-     * this priority when creating the file event*/
-    int old_priority = conn->priority;
+    aeEventLoop *old_el = connGetEventLoop(conn);
     conn->priority = priority;
-    if (conn->fd != -1 && server.el && server.hp_el) {
-        if (priority == CONN_PRIORITY_HIGH && old_priority != CONN_PRIORITY_HIGH) {
-            /* Query the actual registered events in the main loop and mirror them */
-            int mask = aeGetFileEvents(server.el, conn->fd);
-            if (mask & AE_READABLE) aeCreateFileEvent(server.hp_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
-            if (mask & AE_WRITABLE) aeCreateFileEvent(server.hp_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
-        } else if (priority != CONN_PRIORITY_HIGH && old_priority == CONN_PRIORITY_HIGH)
-            aeDeleteFileEvent(server.hp_el, conn->fd, AE_READABLE | AE_WRITABLE);
+    aeEventLoop *new_el = connGetEventLoop(conn);
+
+    if (conn->fd != -1 && old_el != new_el) {
+        int mask = aeGetFileEvents(old_el, conn->fd);
+        if (mask != AE_NONE) {
+            aeDeleteFileEvent(old_el, conn->fd, AE_READABLE | AE_WRITABLE);
+            if (mask & AE_READABLE)
+                aeCreateFileEvent(new_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
+            if (mask & AE_WRITABLE)
+                aeCreateFileEvent(new_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
+        }
     }
 }
 
 int connGetPriority(connection *conn) {
     /* Always return CONN_PRIORITY_NORMAL if conn is NULL.*/
     return conn ? conn->priority : CONN_PRIORITY_NORMAL;
+}
+
+/* Get the correct event loop for a connection based on its priority. */
+aeEventLoop *connGetEventLoop(connection *conn) {
+    if (conn && conn->priority == CONN_PRIORITY_HIGH && server.hp_el && aeGetPollFd(server.hp_el) != -1)
+        return server.hp_el;
+    return server.el;
 }

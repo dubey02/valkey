@@ -101,7 +101,7 @@ class SocketPrioritizationTest : public ::testing::Test {
         server.el = aeCreateEventLoop(1024);
         server.hp_el = aeCreateEventLoop(1024);
         if (server.el && server.hp_el) {
-            server.el->hp_event_loop = server.hp_el;
+            aeLinkHighPriorityEventLoop(server.el, server.hp_el);
         }
         g_execution_count = 0;
     }
@@ -175,7 +175,7 @@ TEST_P(SocketPrioritizationConnTest, DynamicPriorityUpdateOnActiveConnection) {
     /* Dynamically upgrade connection to high priority */
     connSetPriority(conn, CONN_PRIORITY_HIGH);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_HIGH);
-    EXPECT_NE(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
+    EXPECT_EQ(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
     EXPECT_NE(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
     /* Dynamically downgrade connection back to normal priority */
