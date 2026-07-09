@@ -28,6 +28,10 @@ elseif (USE_TCMALLOC OR USE_TCMALLOC_MINIMAL)
     list(APPEND COMPILE_DEFINITIONS "USE_TCMALLOC")
 endif ()
 
+if (BUILD_WITH_ZSTD)
+    list(APPEND COMPILE_DEFINITIONS "HAVE_ZSTD")
+endif ()
+
 # Fetch GoogleTest using FetchContent (modern approach)
 include(FetchContent)
 FetchContent_Declare(
@@ -45,6 +49,9 @@ target_compile_options(valkeylib-gtest PRIVATE -Og -g -fno-lto)
 target_compile_definitions(valkeylib-gtest PRIVATE "${COMPILE_DEFINITIONS}")
 target_include_directories(valkeylib-gtest PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/deps)
 target_link_libraries(valkeylib-gtest PRIVATE ffc)
+if (BUILD_WITH_ZSTD)
+    target_link_libraries(valkeylib-gtest PRIVATE PkgConfig::ZSTD)
+endif ()
 
 # Generate wrapper files from wrappers.h
 set(GENERATED_WRAPPERS_DIR ${CMAKE_BINARY_DIR}/gtest_generated)
@@ -139,6 +146,7 @@ target_link_libraries(
     PRIVATE
     valkeylib-gtest
     fpconv
+    lz4
     lualib
     hdr_histogram
     valkey::valkey
@@ -146,6 +154,9 @@ target_link_libraries(
     GTest::gmock
     pthread
     ${VALKEY_SERVER_LDFLAGS})
+if (BUILD_WITH_ZSTD)
+    target_link_libraries(valkey-unit-gtests PRIVATE PkgConfig::ZSTD)
+endif ()
 
 if (USE_TLS)
     # Add required libraries needed for TLS
