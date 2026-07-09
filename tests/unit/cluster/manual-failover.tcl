@@ -119,7 +119,6 @@ test "Instance #5 synced with the master" {
 test "Make instance #0 unreachable without killing it" {
     R 0 deferred 1
     R 0 DEBUG SLEEP 2
-    after 200
 }
 
 test "Send CLUSTER FAILOVER to instance #5" {
@@ -164,7 +163,6 @@ test "Instance #5 synced with the master" {
 test "Make instance #0 unreachable without killing it" {
     R 0 deferred 1
     R 0 DEBUG SLEEP 2
-    after 200
 }
 
 test "Send CLUSTER FAILOVER to instance #5" {

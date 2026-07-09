@@ -10,6 +10,9 @@
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#endif
 
 extern "C" {
 #include "ae.h"
@@ -122,6 +125,8 @@ class SocketPrioritizationTest : public ::testing::Test {
     }
 };
 
+class SocketPrioritizationConnTest : public SocketPrioritizationTest, public ::testing::WithParamInterface<int> {};
+
 TEST_F(SocketPrioritizationTest, EventLoopDualInitialization) {
     ASSERT_NE(server.el, (aeEventLoop *)NULL);
     ASSERT_NE(server.hp_el, (aeEventLoop *)NULL);
@@ -129,7 +134,16 @@ TEST_F(SocketPrioritizationTest, EventLoopDualInitialization) {
     EXPECT_EQ(server.hp_el->hp_event_loop, (aeEventLoop *)NULL);
 }
 
-class SocketPrioritizationConnTest : public SocketPrioritizationTest, public ::testing::WithParamInterface<int> {};
+TEST_F(SocketPrioritizationTest, EventLoopLinkageDetails) {
+    int hp_fd = aeGetPollFd(server.hp_el);
+    ASSERT_NE(hp_fd, -1);
+
+    int mask = aeGetFileEvents(server.el, hp_fd);
+    EXPECT_TRUE(mask & AE_READABLE);
+
+    void *client_data = aeGetFileClientData(server.el, hp_fd);
+    EXPECT_EQ(client_data, server.hp_el);
+}
 
 TEST_P(SocketPrioritizationConnTest, ConnectionPriorityMetadataAndHelpers) {
     ConnectionType *ct = connectionByType(GetParam());
@@ -502,3 +516,240 @@ INSTANTIATE_TEST_SUITE_P(
     ConnTypes,
     SocketPrioritizationConnTest,
     ::testing::Values(CONN_TYPE_SOCKET, CONN_TYPE_TLS));
+
+#ifdef __linux__
+/* This test verifies the Linux kernel epoll starvation prevention behavior
+ * as discussed in Valkey Issue #3927 (https://github.com/valkey-io/valkey/issues/3927#issuecomment-4664882443).
+ *
+ * When epoll_wait is called with a maxevents limit smaller than the number of
+ * currently ready level-triggered FDs:
+ * 1. The kernel moves all ready FDs to a temporary transfer list (txlist).
+ * 2. It copies up to maxevents to userspace.
+ * 3. The copied FDs (still ready in LT mode) are re-queued to the tail of the ready list (rdllist).
+ * 4. The remaining unprocessed FDs in txlist are bulk re-spliced to the FRONT of rdllist (via ep_done_scan).
+ *
+ * This ensures that:
+ * - Unprocessed FDs are prioritized over re-queued FDs in the next call.
+ * - New events arriving later are not starved by persistent LT events, because
+ *   eventually the older unreturned events are promoted to the front.
+ *
+ * We verify this by:
+ * 1. Registering 5 pipes (A, B, C, D, E).
+ * 2. Making A, B, C, D ready.
+ * 3. Calling epoll_wait(limit=3) -> returns 3 (e.g., A, B, C). D is left out.
+ * 4. Making E (new event) ready (appended to tail -> [D, A, B, C, E]).
+ * 5. Calling epoll_wait(limit=3) -> must return D (promoted to front), but NOT E (still at tail).
+ * 6. Calling epoll_wait(limit=3) -> must return E (now promoted to front because it was left in txlist).
+ */
+TEST(EpollFairnessTest, KernelBehavior) {
+    const int NUM_PIPES = 5;
+    int pipes[NUM_PIPES][2];
+    int epfd = epoll_create1(0);
+    ASSERT_NE(epfd, -1);
+
+    // 1. Registering 5 pipes (A, B, C, D, E) to epoll (Level-Triggered).
+    for (int i = 0; i < NUM_PIPES; i++) {
+        ASSERT_EQ(pipe(pipes[i]), 0);
+        fcntl(pipes[i][0], F_SETFL, O_NONBLOCK);
+
+        struct epoll_event ee = {0};
+        ee.events = EPOLLIN;
+        ee.data.fd = pipes[i][0];
+        ASSERT_EQ(epoll_ctl(epfd, EPOLL_CTL_ADD, pipes[i][0], &ee), 0);
+    }
+
+    char c = 'x';
+    // 2. Making A, B, C, D ready.
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(write(pipes[i][1], &c, 1), 1);
+    }
+
+    // 3. Calling epoll_wait(limit=3) -> returns 3 (e.g., A, B, C). D is left out.
+    // The unreturned one (D) is moved to the FRONT of rdllist.
+    // The returned ones (A, B, C) are re-queued to the tail.
+    // rdllist is now [D, A, B, C].
+    struct epoll_event events[3];
+    int ready = epoll_wait(epfd, events, 3, 0);
+    ASSERT_EQ(ready, 3);
+
+    // Track which FD was left out in the first call (D).
+    int left_out_fd = -1;
+    for (int i = 0; i < 4; i++) {
+        int fd = pipes[i][0];
+        int found = 0;
+        for (int j = 0; j < ready; j++) {
+            if (events[j].data.fd == fd) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            left_out_fd = fd;
+            break;
+        }
+    }
+    ASSERT_NE(left_out_fd, -1);
+
+    // 4. Making E (new event) ready (appended to tail -> [D, A, B, C, E]).
+    ASSERT_EQ(write(pipes[4][1], &c, 1), 1);
+
+    // 5. Calling epoll_wait(limit=3) -> must return D (promoted to front), but NOT E (still at tail).
+    // Kernel moves [D, A, B, C, E] to txlist.
+    // Copies D, A, B (limit 3 reached). Re-queues D, A, B.
+    // C, E are left in txlist and moved to the FRONT of rdllist -> [C, E, D, A, B].
+    ready = epoll_wait(epfd, events, 3, 0);
+    ASSERT_EQ(ready, 3);
+
+    // Verify that the left-out FD (D) WAS returned in this second call
+    // (proving it was moved to the front and not starved by A, B, C).
+    int found_left_out = 0;
+    for (int i = 0; i < ready; i++) {
+        if (events[i].data.fd == left_out_fd) {
+            found_left_out = 1;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_left_out) << "Left-out FD was starved!";
+
+    // Verify that the new event (E, pipe 4) was NOT returned yet (it was at the tail).
+    for (int i = 0; i < ready; i++) {
+        EXPECT_NE(events[i].data.fd, pipes[4][0]) << "New event E should not be returned yet";
+    }
+
+    // 6. Calling epoll_wait(limit=3) -> must return E (now promoted to front because it was left in txlist).
+    // rdllist was [C, E, D, A, B] due to C, E being moved to the front.
+    // It should return C, E, and one of D, A, B.
+    ready = epoll_wait(epfd, events, 3, 0);
+    ASSERT_EQ(ready, 3);
+
+    // Verify that the new event (E, pipe 4) IS returned now
+    // (proving it was moved to the front in the previous step and not starved).
+    int found_new_event = 0;
+    for (int i = 0; i < ready; i++) {
+        if (events[i].data.fd == pipes[4][0]) {
+            found_new_event = 1;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_new_event) << "New event E was starved by persistent LT events!";
+
+    // Cleanup resources.
+    for (int i = 0; i < NUM_PIPES; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+    close(epfd);
+}
+#endif
+
+#ifdef HAVE_KQUEUE
+#include <sys/event.h>
+#include <sys/time.h>
+
+/* This test verifies the kqueue event delivery fairness behavior.
+ * kqueue generally processes events in FIFO order. When calling kevent
+ * with a limit smaller than the number of ready events:
+ * 1. The returned events are popped from the head of the active list.
+ * 2. Unreturned ready events remain at the head of the list.
+ * 3. Returned events (if still ready/level-triggered) are re-queued to the tail.
+ *
+ * This natural FIFO queuing prevents starvation of both unreturned and new events.
+ *
+ * We verify this by:
+ * 1. Registering 5 pipes (A, B, C, D, E) to kqueue (Level-Triggered).
+ * 2. Making A, B, C, D ready.
+ * 3. Calling kevent(limit=3) -> returns 3 (e.g., A, B, C). D is left out.
+ * 4. Making E (new event) ready (appended to tail -> [D, A, B, C, E]).
+ * 5. Calling kevent(limit=3) -> must return D (promoted to front), but NOT E (still at tail).
+ * 6. Calling kevent(limit=3) -> must return E (now promoted to front because it was left out).
+ */
+TEST(KqueueFairnessTest, KernelBehavior) {
+    const int NUM_PIPES = 5;
+    int pipes[NUM_PIPES][2];
+    int kq = kqueue();
+    ASSERT_NE(kq, -1);
+
+    // 1. Registering 5 pipes (A, B, C, D, E) to kqueue (Level-Triggered).
+    for (int i = 0; i < NUM_PIPES; i++) {
+        ASSERT_EQ(pipe(pipes[i]), 0);
+        fcntl(pipes[i][0], F_SETFL, O_NONBLOCK);
+
+        struct kevent ke;
+        EV_SET(&ke, pipes[i][0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(intptr_t)pipes[i][0]);
+        ASSERT_NE(kevent(kq, &ke, 1, NULL, 0, NULL), -1);
+    }
+
+    char c = 'x';
+    // 2. Making A, B, C, D ready.
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(write(pipes[i][1], &c, 1), 1);
+    }
+
+    // 3. Calling kevent(limit=3) -> returns 3 (e.g., A, B, C). D is left out.
+    struct kevent events[3];
+    struct timespec timeout = {0, 0};
+    int ready = kevent(kq, NULL, 0, events, 3, &timeout);
+    ASSERT_EQ(ready, 3);
+
+    // Track which FD was left out in the first call (D).
+    int left_out_fd = -1;
+    for (int i = 0; i < 4; i++) {
+        int fd = pipes[i][0];
+        int found = 0;
+        for (int j = 0; j < ready; j++) {
+            if ((int)events[j].ident == fd) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            left_out_fd = fd;
+            break;
+        }
+    }
+    ASSERT_NE(left_out_fd, -1);
+
+    // 4. Making E (new event) ready (appended to tail -> [D, A, B, C, E]).
+    ASSERT_EQ(write(pipes[4][1], &c, 1), 1);
+
+    // 5. Calling kevent(limit=3) -> must return D (promoted to front), but NOT E (still at tail).
+    ready = kevent(kq, NULL, 0, events, 3, &timeout);
+    ASSERT_EQ(ready, 3);
+
+    // Verify that the left-out FD (D) WAS returned in this second call.
+    int found_left_out = 0;
+    for (int i = 0; i < ready; i++) {
+        if ((int)events[i].ident == left_out_fd) {
+            found_left_out = 1;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_left_out) << "Left-out FD was starved!";
+
+    // Verify that the new event (E, pipe 4) was NOT returned yet (it was at the tail).
+    for (int i = 0; i < ready; i++) {
+        EXPECT_NE((int)events[i].ident, pipes[4][0]) << "New event E should not be returned yet";
+    }
+
+    // 6. Calling kevent(limit=3) -> must return E (now promoted to front because it was left out).
+    ready = kevent(kq, NULL, 0, events, 3, &timeout);
+    ASSERT_EQ(ready, 3);
+
+    // Verify that the new event (E, pipe 4) IS returned now.
+    int found_new_event = 0;
+    for (int i = 0; i < ready; i++) {
+        if ((int)events[i].ident == pipes[4][0]) {
+            found_new_event = 1;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_new_event) << "New event E was starved!";
+
+    // Cleanup resources.
+    for (int i = 0; i < NUM_PIPES; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+    close(kq);
+}
+#endif
