@@ -605,6 +605,28 @@ char *VM_Strdup(const char *str) {
     return zstrdup(str);
 }
 
+/* Track memory that a module allocated outside the server allocator.
+ * The caller must invoke this API from a command callback or while holding
+ * a thread safe context lock. */
+int VM_AllocateExternalMemory(size_t bytes) {
+    if (zmalloc_increase_used_memory_external(bytes) != 0) {
+        errno = ERANGE;
+        return VALKEYMODULE_ERR;
+    }
+    return VALKEYMODULE_OK;
+}
+
+/* Release memory previously accounted with VM_AllocateExternalMemory().
+ * The caller must invoke this API from a command callback or while holding
+ * a thread safe context lock. */
+int VM_FreeExternalMemory(size_t bytes) {
+    if (zmalloc_decrease_used_memory_external(bytes) != 0) {
+        errno = ERANGE;
+        return VALKEYMODULE_ERR;
+    }
+    return VALKEYMODULE_OK;
+}
+
 /* --------------------------------------------------------------------------
  * Pool allocator
  * -------------------------------------------------------------------------- */
@@ -15131,6 +15153,8 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(TryRealloc);
     REGISTER_API(Free);
     REGISTER_API(Strdup);
+    REGISTER_API(AllocateExternalMemory);
+    REGISTER_API(FreeExternalMemory);
     REGISTER_API(CreateCommand);
     REGISTER_API(GetCommand);
     REGISTER_API(CreateSubcommand);

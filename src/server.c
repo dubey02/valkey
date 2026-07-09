@@ -6305,6 +6305,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         char used_memory_rss_hmem[64];
         char maxmemory_hmem[64];
         size_t zmalloc_used = zmalloc_used_memory();
+        size_t module_external_memory = zmalloc_used_external_memory();
         size_t total_system_mem = server.system_memory_size;
         const char *evict_policy = evictPolicyToString();
         long long memory_lua = evalMemory();
@@ -6331,6 +6332,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             info,
             "# Memory\r\n" FMTARGS(
                 "used_memory:%zu\r\n", zmalloc_used,
+                "used_memory_module_external:%zu\r\n", module_external_memory,
                 "used_memory_human:%s\r\n", hmem,
                 "used_memory_rss:%zu\r\n", server.cron_malloc_stats.process_rss,
                 "used_memory_rss_human:%s\r\n", used_memory_rss_hmem,
