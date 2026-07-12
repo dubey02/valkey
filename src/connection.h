@@ -523,7 +523,9 @@ sds getListensInfoString(sds info);
 
 /* Get or set connection scheduling priority (see connPriority enum). */
 void connSetPriority(connection *conn, int priority);
+void connUpgradePriority(connection *conn, int priority);
 int connGetPriority(connection *conn);
+
 aeEventLoop *connGetEventLoop(connection *conn);
 
 int RedisRegisterConnectionTypeSocket(void);

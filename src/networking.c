@@ -4590,7 +4590,8 @@ int clientSetName(client *c, robj *name, const char **err) {
 
     if (name && len >= 9 && strncmp(objectGetVal(name), "sentinel-", 9) == 0) {
         if (c->conn) {
-            connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+            /* Upgrade connection priority to high for sentinel */
+            connUpgradePriority(c->conn, CONN_PRIORITY_HIGH);
         }
     }
     return C_OK;

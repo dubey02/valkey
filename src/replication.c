@@ -1169,9 +1169,9 @@ void syncCommand(client *c) {
     }
 
     serverLog(LL_NOTICE, "Replica %s asks for synchronization", replicationGetReplicaName(c));
-    /* Upgrade replica connection to high priority */
     if (c->conn) {
-        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+        /* Upgrade replica connection to high priority */
+        connUpgradePriority(c->conn, CONN_PRIORITY_HIGH);
     }
 
     /* Try a partial resynchronization if this is a PSYNC command.
@@ -4349,7 +4349,7 @@ void syncWithPrimary(connection *conn) {
     if (psync_result == PSYNC_FULLRESYNC_DUAL_CHANNEL) {
         /* Create RDB connection */
         server.repl_rdb_transfer_s = connCreate(connTypeOfReplication());
-        /* Upgrade connection to high priority */
+        /* Set connection to high priority */
         connSetPriority(server.repl_rdb_transfer_s, CONN_PRIORITY_HIGH);
         if (connConnect(server.repl_rdb_transfer_s, server.primary_host, server.primary_port, server.bind_source_addr,
                         server.repl_mptcp, dualChannelFullSyncWithPrimary) == C_ERR) {
@@ -4401,7 +4401,7 @@ void syncWithPrimary(connection *conn) {
 
 int connectWithPrimary(void) {
     server.repl_transfer_s = connCreate(connTypeOfReplication());
-    /* Upgrade connection to high priority */
+    /* Set connection to high priority */
     connSetPriority(server.repl_transfer_s, CONN_PRIORITY_HIGH);
     if (connConnect(server.repl_transfer_s, server.primary_host, server.primary_port, server.bind_source_addr,
                     server.repl_mptcp, syncWithPrimary) == C_ERR) {

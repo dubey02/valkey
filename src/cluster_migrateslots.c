@@ -827,7 +827,7 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->client->slot_migration_job = job;
     if (c && c->conn) {
         /* Upgrade connection to high priority */
-        connSetPriority(c->conn, CONN_PRIORITY_HIGH);
+        connUpgradePriority(c->conn, CONN_PRIORITY_HIGH);
     }
 
     /* We treat slot imports like primaries. Primaries are expected to have a
@@ -1325,7 +1325,7 @@ int connectSlotExportJob(slotMigrationJob *job) {
               port);
 
     job->conn = connCreate(connTypeOfReplication());
-    /* Upgrade connection to high priority */
+    /* Set connection to high priority */
     connSetPriority(job->conn, CONN_PRIORITY_HIGH);
     if (connConnect(job->conn, n->ip, port, server.bind_source_addr,
                     0, slotExportConnectHandler) == C_ERR) {

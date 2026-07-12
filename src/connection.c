@@ -168,8 +168,8 @@ sds getListensInfoString(sds info) {
 
     return info;
 }
-
-void connSetPriority(connection *conn, int priority) {
+/* Upgrade connection priority */
+void connUpgradePriority(connection *conn, int priority) {
     if (!conn) return;
     if (conn->priority == priority) return;
 
@@ -189,6 +189,14 @@ void connSetPriority(connection *conn, int priority) {
     }
 }
 
+/* Set connection priority */
+void connSetPriority(connection *conn, int priority) {
+    if (!conn) return;
+    if (conn->priority == priority) return;
+    conn->priority = priority;
+}
+
+/* Get connection priority */
 int connGetPriority(connection *conn) {
     /* Always return CONN_PRIORITY_NORMAL if conn is NULL.*/
     return conn ? conn->priority : CONN_PRIORITY_NORMAL;

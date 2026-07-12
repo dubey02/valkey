@@ -187,13 +187,13 @@ TEST_P(SocketPrioritizationConnTest, DynamicPriorityUpdateOnActiveConnection) {
     EXPECT_EQ(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
     /* Dynamically upgrade connection to high priority */
-    connSetPriority(conn, CONN_PRIORITY_HIGH);
+    connUpgradePriority(conn, CONN_PRIORITY_HIGH);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_HIGH);
     EXPECT_EQ(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
     EXPECT_NE(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
 
     /* Dynamically downgrade connection back to normal priority */
-    connSetPriority(conn, CONN_PRIORITY_NORMAL);
+    connUpgradePriority(conn, CONN_PRIORITY_NORMAL);
     EXPECT_EQ(connGetPriority(conn), CONN_PRIORITY_NORMAL);
     EXPECT_NE(aeGetFileEvents(server.el, read_fd) & AE_READABLE, 0);
     EXPECT_EQ(aeGetFileEvents(server.hp_el, read_fd) & AE_READABLE, 0);
