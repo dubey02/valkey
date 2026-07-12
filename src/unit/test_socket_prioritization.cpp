@@ -265,12 +265,9 @@ TEST_F(SocketPrioritizationTest, PreemptionOfNormalEventsByHighPriorityLoop) {
     close(hp_pipe[1]);
 }
 
-TEST_F(SocketPrioritizationTest, QoSCommandParsingAndNames) {
-    EXPECT_EQ(getClientQoSByName((char *)"normal"), CONN_PRIORITY_NORMAL);
-    EXPECT_EQ(getClientQoSByName((char *)"prioritized"), CONN_PRIORITY_HIGH);
-    EXPECT_EQ(getClientQoSByName((char *)"invalid-qos"), -1);
-    EXPECT_STREQ(getClientQoSName(CONN_PRIORITY_NORMAL), "normal");
-    EXPECT_STREQ(getClientQoSName(CONN_PRIORITY_HIGH), "prioritized");
+TEST_F(SocketPrioritizationTest, QoSNames) {
+    EXPECT_STREQ(getConnectionPriorityName(CONN_PRIORITY_NORMAL), "normal");
+    EXPECT_STREQ(getConnectionPriorityName(CONN_PRIORITY_HIGH), "prioritized");
 }
 
 static void testHighPriorityWriteCallback(struct connection *conn) {

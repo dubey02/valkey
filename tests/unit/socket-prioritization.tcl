@@ -8,17 +8,17 @@ start_server {tags {"socket-prioritization"}} {
         $c1 client setname qostestclient
 
         # By default client is normal priority
-        set res [r client list qos normal name qostestclient]
-        assert_match "*name=qostestclient*qos=normal*" $res
+        set res [r client list not-flags H name qostestclient]
+        assert_match "*name=qostestclient*flags=N*" $res
 
-        set res_high [r client list qos prioritized name qostestclient]
+        set res_high [r client list flags H name qostestclient]
         assert_equal "" $res_high
 
-        # Test invalid qos argument
-        assert_error "*Unknown qos*" {r client list qos invalid_qos}
+        # Test invalid flags argument
+        assert_error "*Unknown flags*" {r client list flags invalid_flag}
 
-        # Kill client by qos
-        set killed [r client kill qos normal name qostestclient]
+        # Kill client by flags
+        set killed [r client kill not-flags H name qostestclient]
         assert_equal 1 $killed
         assert_error "*I/O error*" {$c1 ping}
         catch {$c1 close}
@@ -42,9 +42,9 @@ start_server {tags {"socket-prioritization"}} {
                 fail "Can't turn the instance into a replica"
             }
 
-            # On primary server, verify that a client connection has qos=prioritized for the replica
-            set rep_list [$primary client list qos prioritized]
-            assert_match "*qos=prioritized*" $rep_list
+            # On primary server, verify that a client connection has flags=H for the replica
+            set rep_list [$primary client list flags H]
+            assert_match "*flags=*H*" $rep_list
 
             set val [string repeat "a" 1024]
             for {set i 0} {$i < 50} {incr i} {
@@ -59,8 +59,8 @@ start_server {tags {"socket-prioritization"}} {
                 fail "Replica failed to sync 50 keys"
             }
 
-            # Verify CLIENT KILL qos prioritized kills the replica connection
-            set killed [$primary client kill qos prioritized]
+            # Verify CLIENT KILL flags H kills the replica connection
+            set killed [$primary client kill flags H]
             assert {$killed >= 1}
         }
     } {} {external:skip}
@@ -76,15 +76,15 @@ start_server {tags {"socket-prioritization"}} {
             set replica_mock [valkey $primary_host $primary_port 0 $::tls]
             $replica_mock client setname replica_mock_$io_threads
             
-            set res [$primary client list qos normal name replica_mock_$io_threads]
-            assert_match "*name=replica_mock_$io_threads*qos=normal*" $res
-            assert_equal "" [$primary client list qos prioritized name replica_mock_$io_threads]
+            set res [$primary client list not-flags H name replica_mock_$io_threads]
+            assert_match "*name=replica_mock_$io_threads*flags=N*" $res
+            assert_equal "" [$primary client list flags H name replica_mock_$io_threads]
             
             $replica_mock write "PSYNC ? -1\r\n"
             $replica_mock flush
             
             wait_for_condition 50 100 {
-                [string match "*name=replica_mock_${io_threads}*qos=prioritized*" [$primary client list qos prioritized name replica_mock_$io_threads]]
+                [string match "*name=replica_mock_${io_threads}*flags=*H*" [$primary client list flags H name replica_mock_$io_threads]]
             } else {
                 fail "Replica connection was not upgraded to high priority (io-threads=$io_threads)"
             }

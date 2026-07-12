@@ -7188,7 +7188,7 @@ void addReplyClusterLinkDescription(client *c, clusterLink *link) {
     addReplyLongLong(c, link->send_msg_queue_mem);
 
     addReplyBulkCString(c, "qos");
-    addReplyBulkCString(c, getClientQoSName(connGetPriority(link->conn)));
+    addReplyBulkCString(c, getConnectionPriorityName(connGetPriority(link->conn)));
 }
 
 /* Add to the output buffer of the given client an array of cluster link descriptions,

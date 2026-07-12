@@ -174,6 +174,7 @@ void connUpgradePriority(connection *conn, int priority) {
     if (conn->priority == priority) return;
 
     aeEventLoop *old_el = connGetEventLoop(conn);
+    int old_priority = conn->priority;
     conn->priority = priority;
     aeEventLoop *new_el = connGetEventLoop(conn);
 
@@ -187,6 +188,8 @@ void connUpgradePriority(connection *conn, int priority) {
                 aeCreateFileEvent(new_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
         }
     }
+
+    serverLog(LL_DEBUG, "Connection fd %d qos upgraded from %s to %s", conn->fd, getConnectionPriorityName(old_priority), getConnectionPriorityName(priority));
 }
 
 /* Set connection priority */
@@ -207,4 +210,13 @@ aeEventLoop *connGetEventLoop(connection *conn) {
     if (conn && conn->priority == CONN_PRIORITY_HIGH && server.hp_el && aeGetPollFd(server.hp_el) != -1)
         return server.hp_el;
     return server.el;
+}
+
+/* Get connection priority name from priority value. */
+const char *getConnectionPriorityName(int priority) {
+    switch (priority) {
+    case CONN_PRIORITY_NORMAL: return "normal";
+    case CONN_PRIORITY_HIGH: return "prioritized";
+    default: return "normal";
+    }
 }

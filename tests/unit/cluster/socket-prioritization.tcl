@@ -5,14 +5,14 @@ start_cluster 2 2 {tags {socket-prioritization external:skip cluster}} {
     }
 
     test "Verify CLIENT LIST qos filters for replica links" {
-        set high_clients [R 0 client list qos prioritized]
-        assert_match "*qos=prioritized*" $high_clients
+        set high_clients [R 0 client list flags H]
+        assert_match "*flags=*H*" $high_clients
 
         set normal_cl [valkey 127.0.0.1 [srv 0 port] 0 $::tls]
         $normal_cl client setname clusternorm
 
-        assert_match "*name=clusternorm*qos=normal*" [R 0 client list qos normal name clusternorm]
-        assert_equal "" [R 0 client list qos prioritized name clusternorm]
+        assert_match "*name=clusternorm*flags=N*" [R 0 client list not-flags H name clusternorm]
+        assert_equal "" [R 0 client list flags H name clusternorm]
         $normal_cl close
     }
 
@@ -81,7 +81,7 @@ start_cluster 2 2 {tags {socket-prioritization external:skip cluster}} {
     }
 
     proc check_prioritized_client_count {node_idx expected_min} {
-        set prioritized [string trim [R $node_idx client list qos prioritized]]
+        set prioritized [string trim [R $node_idx client list flags H]]
         if {$prioritized eq ""} {
             set count 0
         } else {
@@ -92,7 +92,7 @@ start_cluster 2 2 {tags {socket-prioritization external:skip cluster}} {
 
     test "Verify CLUSTER MIGRATESLOTS connection is prioritized" {
         set target_id [R 1 CLUSTER MYID]
-        set prioritized_before [string trim [R 1 client list qos prioritized]]
+        set prioritized_before [string trim [R 1 client list flags H]]
         if {$prioritized_before eq ""} {
             set expected_min 0
         } else {
@@ -107,7 +107,7 @@ start_cluster 2 2 {tags {socket-prioritization external:skip cluster}} {
             [check_prioritized_client_count 1 $expected_min]
         } else {
             puts "Before: $prioritized_before"
-            puts "After: [R 1 client list qos prioritized]"
+            puts "After: [R 1 client list flags H]"
             fail "Migration connection did not appear on target as prioritized"
         }
         

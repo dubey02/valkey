@@ -1649,7 +1649,7 @@ start_server {tags {"introspection"}} {
                 # Get the tot-net-out of the replica before sending the command.
                 set info_list [$primary client list]
                 foreach info [split $info_list "\r\n"] {
-                    if {[string match "* flags=S *" $info]} {
+                    if {[string match "* flags=*S* *" $info]} {
                         set out_before [get_field_in_client_info $info "tot-net-out"]
                         break
                     }
@@ -1662,7 +1662,7 @@ start_server {tags {"introspection"}} {
                 # Get the tot-net-out of the replica after sending the command.
                 set info_list [$primary client list]
                 foreach info [split $info_list "\r\n"] {
-                    if {[string match "* flags=S *" $info]} {
+                    if {[string match "* flags=*S* *" $info]} {
                         set out_after [get_field_in_client_info $info "tot-net-out"]
                         break
                     }
@@ -2075,12 +2075,15 @@ test {Prioritize Sentinel connections based on client name} {
     start_server {tags {"introspection"}} {
         set rd [valkey_client]
         
-        # Helper to get QoS of a client by its ID
         proc get_client_qos {id} {
             set clients [split [string trim [r client list]] "\n"]
             foreach c $clients {
-                if {[regexp "id=$id .* qos=(\\w+)" $c match qos]} {
-                    return $qos
+                if {[regexp "id=$id .* flags=(\\w+)" $c match flags]} {
+                    if {[string match "*H*" $flags]} {
+                        return "prioritized"
+                    } else {
+                        return "normal"
+                    }
                 }
             }
             return "unknown"

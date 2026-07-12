@@ -521,11 +521,11 @@ static inline aeFileProc *connAcceptHandler(ConnectionType *ct) {
 /* Get Listeners information, note that caller should free the non-empty string */
 sds getListensInfoString(sds info);
 
-/* Get or set connection scheduling priority (see connPriority enum). */
+/* Connection qos(see connPriority enum). */
 void connSetPriority(connection *conn, int priority);
 void connUpgradePriority(connection *conn, int priority);
 int connGetPriority(connection *conn);
-
+const char *getConnectionPriorityName(int priority);
 aeEventLoop *connGetEventLoop(connection *conn);
 
 int RedisRegisterConnectionTypeSocket(void);

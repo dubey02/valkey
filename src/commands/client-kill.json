@@ -46,7 +46,7 @@
             ],
             [
                 "10.0.0",
-                "Added `QOS` filter."
+                "Added `H` flag to indicate high priority clients."
             ]
         ],
         "command_flags": [
@@ -230,25 +230,7 @@
                                 "optional": true,
                                 "since": "9.0.0"
                             },
-                            {
-                                "token": "QOS",
-                                "name": "qos",
-                                "type": "oneof",
-                                "optional": true,
-                                "since": "10.0.0",
-                                "arguments": [
-                                    {
-                                        "name": "normal",
-                                        "type": "pure-token",
-                                        "token": "normal"
-                                    },
-                                    {
-                                        "name": "prioritized",
-                                        "type": "pure-token",
-                                        "token": "prioritized"
-                                    }
-                                ]
-                            },
+                            
                             {
                                 "token": "NOT-TYPE",
                                 "name": "not-client-type",

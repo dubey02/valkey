@@ -3004,7 +3004,6 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
-int getClientQoSByName(char *name);
 const char *getClientQoSName(int qos);
 void flushReplicasOutputBuffers(void);
 void disconnectReplicas(void);

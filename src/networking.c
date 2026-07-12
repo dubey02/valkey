@@ -98,8 +98,6 @@ typedef struct {
     /* Client ip for filtering. If NULL, no filtering is applied. */
     sds ip;
     sds not_ip;
-    /* Client QoS (connection priority) to filter. If set to -1, no QoS filtering is applied. */
-    int qos;
 } clientFilter;
 
 /* Types of payloads in reply buffers (c->buf and c->reply)
@@ -4395,7 +4393,7 @@ int isClientConnIpV6(client *c) {
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (!server.crashed) waitForClientIO(client);
-    char flags[17], events[3], capa[9], conninfo[CONN_INFO_LEN], *p;
+    char flags[32], events[3], capa[9], conninfo[CONN_INFO_LEN], *p;
 
     p = flags;
     if (client->flag.replica) {
@@ -4423,6 +4421,7 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.import_source) *p++ = 'I';
     if (client->slot_migration_job && isImportSlotMigrationJob(client->slot_migration_job)) *p++ = 'i';
     if (client->slot_migration_job && !isImportSlotMigrationJob(client->slot_migration_job)) *p++ = 'E';
+    if (client->conn && connGetPriority(client->conn) == CONN_PRIORITY_HIGH) *p++ = 'H';
     if (p == flags) *p++ = 'N';
     *p++ = '\0';
 
@@ -4483,8 +4482,7 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
             " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : "",
             " tot-net-in=%U", client->net_input_bytes,
             " tot-net-out=%U", client->net_output_bytes,
-            " tot-cmds=%U", client->commands_processed,
-            " qos=%s", getClientQoSName(connGetPriority(client->conn))));
+            " tot-cmds=%U", client->commands_processed));
     return ret;
 }
 
@@ -4507,8 +4505,7 @@ sds catClientInfoShortString(sds s, client *client, int hide_user_data) {
             " name=%s", hide_user_data ? "*redacted*" : (client->name ? (char *)objectGetVal(client->name) : ""),
             " user=%s", hide_user_data ? "*redacted*" : (client->user ? client->user->name : "(superuser)"),
             " lib-name=%s", client->lib_name ? (char *)objectGetVal(client->lib_name) : "",
-            " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : "",
-            " qos=%s", getClientQoSName(connGetPriority(client->conn))));
+            " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : ""));
     return ret;
 }
 
@@ -4912,14 +4909,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
             }
             filter->not_ip = sdsnew(objectGetVal(c->argv[index + 1]));
             index += 2;
-        } else if (!strcasecmp(objectGetVal(c->argv[index]), "qos") && moreargs) {
-            int qos = getClientQoSByName(objectGetVal(c->argv[index + 1]));
-            if (qos == -1) {
-                addReplyErrorFormat(c, "Unknown qos '%s'", (char *)objectGetVal(c->argv[index + 1]));
-                return C_ERR;
-            }
-            filter->qos = qos;
-            index += 2;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return C_ERR;
@@ -4966,6 +4955,7 @@ static int validateClientFlagFilter(sds flag_filter) {
         case 'I':
         case 'i':
         case 'E':
+        case 'H':
         case 'N':
             /* Valid flag, do nothing. */
             break;
@@ -4998,12 +4988,6 @@ static int clientMatchesFilter(client *client, clientFilter *client_filter) {
     if (client_filter->db_number != -1 && client->db->id != client_filter->db_number) return 0;
     if (client_filter->capa && clientMatchesCapaFilter(client, client_filter->capa) == 0) return 0;
     if (client_filter->ip && clientMatchesIpFilter(client, client_filter->ip) == 0) return 0;
-    if (client_filter->qos != -1) {
-        int pri = connGetPriority(client->conn);
-        if (pri != client_filter->qos) {
-            return 0;
-        }
-    }
 
     /* Check each negative filter condition and return false if the client matches. */
     if (client_filter->not_addr && strcmp(getClientPeerId(client), client_filter->not_addr) == 0) return 0;
@@ -5132,6 +5116,9 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'E': /* Slot migration export flag */
             if (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) return 0;
             break;
+        case 'H': /* High priority connection */
+            if (!c->conn || connGetPriority(c->conn) != CONN_PRIORITY_HIGH) return 0;
+            break;
         case 'N': /* Check for no flags */
             if (c->flag.replica || c->flag.primary || c->flag.pubsub ||
                 c->flag.multi || c->flag.blocked || c->flag.tracking ||
@@ -5140,7 +5127,8 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
                 c->flag.unblocked || c->flag.close_asap ||
                 c->flag.unix_socket || c->flag.readonly ||
                 c->flag.no_evict || c->flag.no_touch ||
-                c->flag.import_source || c->slot_migration_job) {
+                c->flag.import_source || c->slot_migration_job ||
+                (c->conn && connGetPriority(c->conn) == CONN_PRIORITY_HIGH)) {
                 return 0;
             }
             break;
@@ -5288,7 +5276,6 @@ void clientListCommand(client *c) {
         filter.not_type = -1;
         filter.db_number = -1;
         filter.not_db_number = -1;
-        filter.qos = -1;
 
         int i = 2;
 
@@ -5352,7 +5339,6 @@ void clientKillCommand(client *c) {
     client_filter.not_type = -1;
     client_filter.db_number = -1;
     client_filter.not_db_number = -1;
-    client_filter.qos = -1;
     client_filter.skipme = 1;
 
     int killed = 0, close_this_client = 0;
@@ -6154,23 +6140,6 @@ char *getClientTypeName(int client_class) {
     case CLIENT_TYPE_SLOT_IMPORT: return "slot-import";
     case CLIENT_TYPE_SLOT_EXPORT: return "slot-export";
     default: return NULL;
-    }
-}
-
-int getClientQoSByName(char *name) {
-    if (!strcasecmp(name, "normal"))
-        return CONN_PRIORITY_NORMAL;
-    else if (!strcasecmp(name, "prioritized"))
-        return CONN_PRIORITY_HIGH;
-    else
-        return -1;
-}
-
-const char *getClientQoSName(int qos) {
-    switch (qos) {
-    case CONN_PRIORITY_NORMAL: return "normal";
-    case CONN_PRIORITY_HIGH: return "prioritized";
-    default: return "normal";
     }
 }
 
