@@ -7841,9 +7841,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
 
     aeMain(server.el);
     aeDeleteEventLoop(server.el);
-    if (server.hp_el) {
-        aeDeleteEventLoop(server.hp_el);
-    }
+    aeDeleteEventLoop(server.hp_el);
     return 0;
 }
 

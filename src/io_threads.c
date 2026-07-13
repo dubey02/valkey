@@ -943,9 +943,12 @@ int processIOThreadsResponses(void) {
         total_processed += processed_now;
     }
 
+    int iteration = 0;
     /* Pass 2: Process normal-priority responses in batches, checking high-priority outbox between batches */
     while ((processed_now = processOutboxBatch(&io_shared_outbox[CONN_PRIORITY_NORMAL])) > 0) {
         total_processed += processed_now;
+        /* Process high-priority events preemptively */
+        aeProcessHPEventsIfNeeded(server.hp_el, iteration++);
         /* Interleaving check: drain any newly arrived high-priority responses */
         int hp_now;
         while ((hp_now = processOutboxBatch(&io_shared_outbox[CONN_PRIORITY_HIGH])) > 0) {

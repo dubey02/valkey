@@ -603,8 +603,12 @@ static void hpEventLoopHandler(aeEventLoop *el, int fd, void *privdata, int mask
 void aeLinkHighPriorityEventLoop(aeEventLoop *eventLoop, aeEventLoop *hp_event_loop) {
     eventLoop->hp_event_loop = hp_event_loop;
     int hp_fd = aeGetPollFd(hp_event_loop);
-    if (hp_fd != -1)
-        aeCreateFileEvent(eventLoop, hp_fd, AE_READABLE, hpEventLoopHandler, hp_event_loop);
+    if (hp_fd != -1) aeCreateFileEvent(eventLoop, hp_fd, AE_READABLE, hpEventLoopHandler, hp_event_loop);
+}
+
+/* Process high-priority events preemptively if needed. */
+void aeProcessHPEventsIfNeeded(aeEventLoop *hp_event_loop, int iteration) {
+    if (hp_event_loop) PROCESS_HP_EVENTS_IF_NEEDED(hp_event_loop, iteration);
 }
 
 /* Get the underlying poll file descriptor of the event loop. */

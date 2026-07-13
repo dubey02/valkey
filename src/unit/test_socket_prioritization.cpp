@@ -14,11 +14,15 @@
 #include <sys/epoll.h>
 #endif
 
+#define _Static_assert static_assert
 extern "C" {
 #include "ae.h"
 #include "connection.h"
+#include "io_threads.h"
 #include "server.h"
 }
+#undef _Static_assert
+
 
 /* Static tracking for preemption test callbacks */
 static int g_execution_order[1024];
@@ -508,6 +512,124 @@ TEST_F(SocketPrioritizationTest, LevelTriggeredBatchProcessingAndStarvationPreve
         close(pipes[i][1]);
     }
 }
+
+TEST_F(SocketPrioritizationTest, ExplicitHPEventsPolling) {
+    int hp_pipe[2];
+    int ret = pipe(hp_pipe);
+    ASSERT_EQ(ret, 0);
+    fcntl(hp_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(hp_pipe[1], F_SETFL, O_NONBLOCK);
+
+    /* Register high priority event on server.hp_el */
+    ret = aeCreateFileEvent(server.hp_el, hp_pipe[0], AE_READABLE, testHighPriorityEventCallback, NULL);
+    EXPECT_EQ(ret, AE_OK);
+
+    /* Write 1 byte to pipe so it fires */
+    char c = 'x';
+    if (write(hp_pipe[1], &c, 1) < 0) {
+        /* Ignore write error */
+    }
+
+    /* Force poll by setting last_poll_us to 0 */
+    server.hp_el->last_poll_us = 0;
+    g_execution_count = 0;
+
+    /* Call the new polling function. It should poll server.hp_el and trigger the callback */
+    aeProcessHPEventsIfNeeded(server.hp_el, 0);
+
+    /* Verify that high priority event executed */
+    EXPECT_EQ(g_execution_count, 1);
+    if (g_execution_count > 0) {
+        EXPECT_EQ(g_execution_order[0], 999);
+    }
+
+    /* Cleanup */
+    aeDeleteFileEvent(server.hp_el, hp_pipe[0], AE_READABLE);
+    close(hp_pipe[0]);
+    close(hp_pipe[1]);
+}
+
+static client *createTestClientWithConn(connection *conn) {
+    client *c = (client *)(zcalloc(sizeof(client)));
+    c->buf = (char *)zmalloc_usable(PROTO_REPLY_CHUNK_BYTES, &c->buf_usable_size);
+    c->reply = listCreate();
+    listSetFreeMethod(c->reply, freeClientReplyValue);
+    listSetDupMethod(c->reply, dupClientReplyValue);
+    c->conn = conn;
+    c->deferred_reply_bytes = ULLONG_MAX;
+    return c;
+}
+
+static void freeTestClientWithConn(client *c) {
+    zfree(c->buf);
+    listRelease(c->reply);
+    zfree(c);
+}
+
+TEST_F(SocketPrioritizationTest, HPPollingDuringResponseProcessing) {
+    /* Initialize IO threads queues with 2 threads (no threads spawned) */
+    int prev_threads = server.io_threads_num;
+    server.io_threads_num = 2;
+    initIOThreads(2);
+
+    /* Create a pipe to mock a connection and register it */
+    int normal_fds[2];
+    ASSERT_EQ(pipe(normal_fds), 0);
+    fcntl(normal_fds[0], F_SETFL, O_NONBLOCK);
+    fcntl(normal_fds[1], F_SETFL, O_NONBLOCK);
+
+    ConnectionType *ct = connectionByType(CONN_TYPE_SOCKET);
+    connection *normal_conn = connCreate(ct);
+    normal_conn->fd = normal_fds[0];
+    connSetPriority(normal_conn, CONN_PRIORITY_NORMAL);
+    normal_conn->state = CONN_STATE_CONNECTED;
+    client *normal_client = createTestClientWithConn(normal_conn);
+
+    /* Create HP event on server.hp_el */
+    int hp_pipe[2];
+    ASSERT_EQ(pipe(hp_pipe), 0);
+    fcntl(hp_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(hp_pipe[1], F_SETFL, O_NONBLOCK);
+
+    int ret = aeCreateFileEvent(server.hp_el, hp_pipe[0], AE_READABLE, testHighPriorityEventCallback, NULL);
+    ASSERT_EQ(ret, AE_OK);
+
+    /* Setup Normal response to process */
+    server.stat_io_writes_pending = 1;
+    normal_client->io_write_state = CLIENT_COMPLETED_IO;
+    sendToMainThread(normal_client, JOB_RES_WRITE_CLIENT);
+
+    /* Write to HP pipe to make HP event ready */
+    char c = 'h';
+    ASSERT_EQ(write(hp_pipe[1], &c, 1), 1);
+
+    /* Force HP poll by setting last_poll_us to 0 */
+    server.hp_el->last_poll_us = 0;
+    g_execution_count = 0;
+
+    /* Execute response processing.
+     * It will process the Normal response, and should poll server.hp_el.
+     * Because we set last_poll_us = 0, the poll should run and execute the HP callback. */
+    processIOThreadsResponses();
+
+    /* Verify that the HP callback was executed DURING processIOThreadsResponses.
+     * If it was executed, g_execution_count should be 1, and the callback would set it to 999. */
+    EXPECT_EQ(g_execution_count, 1);
+    if (g_execution_count > 0) {
+        EXPECT_EQ(g_execution_order[0], 999);
+    }
+
+    /* Cleanup */
+    aeDeleteFileEvent(server.hp_el, hp_pipe[0], AE_READABLE);
+    close(hp_pipe[0]);
+    close(hp_pipe[1]);
+    close(normal_fds[0]);
+    close(normal_fds[1]);
+    freeTestClientWithConn(normal_client);
+    connClose(normal_conn);
+    server.io_threads_num = prev_threads;
+}
+
 
 INSTANTIATE_TEST_SUITE_P(
     ConnTypes,
