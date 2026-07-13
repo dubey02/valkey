@@ -78,14 +78,33 @@
                         "type": "integer",
                         "token": "PX",
                         "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT",
+                        "since": "10.0.0"
                     }
                 ]
             }
         ],
-
         "reply_schema": {
-            "description": "The value of key after the increment",
-            "type": "integer"
+            "oneOf": [
+                {
+                    "description": "The value of key after the increment",
+                    "type": "integer"
+                },
+                {
+                    "description": "Key does not exist.",
+                    "type": "null"
+                }
+            ]
         }
     }
 }

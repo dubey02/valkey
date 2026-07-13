@@ -38,8 +38,16 @@
             }
         ],
         "reply_schema": {
-            "type": "integer",
-            "description": "The value of the key after incrementing it."
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "description": "The value of the key after incrementing it."
+                },
+                {
+                    "description": "Key does not exist.",
+                    "type": "null"
+                }
+            ]
         },
         "arguments": [
             {
@@ -85,6 +93,18 @@
                         "name": "px",
                         "type": "integer",
                         "token": "PX",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT",
                         "since": "10.0.0"
                     }
                 ]

@@ -1151,6 +1151,13 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         incr  5   6  1
         decr  5   4 -1
     } {
+        # Happy path
+        test "$cmd NX does not modify existing key" {
+            r set counter $init_val
+            assert_equal {} [r $cmd counter NX]
+            assert_equal $init_val [r get counter]
+        }
+
         test "$cmd XX modifies existing key" {
             r set counter $init_val
             assert_equal $xx_expected [r $cmd counter XX]
@@ -1176,6 +1183,37 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
             if {$ttl <= 0 || $ttl > 5} {
                 fail "TTL is out of expected range: $ttl"
             }
+        }
+
+        # Unhappy path
+        test "$cmd rejects unknown option" {
+            catch {r $cmd counter  INVALID} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects NX and XX together" {
+            catch {r $cmd counter NX XX} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with no value" {
+            catch {r $cmd counter EX} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX 0" {
+            catch {r $cmd counter EX 0} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with negative value" {
+            catch {r $cmd counter EX -1} err
+            assert_match "*ERR*" $err
+        }
+
+        test "$cmd rejects EX with non-integer value" {
+            catch {r $cmd counter EX abc} err
+            assert_match "*ERR*" $err
         }
     }
 
@@ -1305,11 +1343,6 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
             r del counter
             assert_equal {} [{*}$base XX EX 5]
             assert_equal {} [r get counter]
-        }
-
-        test "$cmd NX + XX rejected" {
-            catch {r $cmd counter $amount NX XX} err
-            assert_match "*ERR*" $err
         }
     }
 

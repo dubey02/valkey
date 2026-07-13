@@ -1,6 +1,6 @@
 {
     "INCRBYFLOAT": {
-        "summary": "Increment the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist.",
+        "summary": "Increments the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist.",
         "complexity": "O(1)",
         "group": "string",
         "since": "2.6.0",
@@ -38,8 +38,16 @@
             }
         ],
         "reply_schema": {
-            "type": "string",
-            "description": "The value of the key after incrementing it."
+            "oneOf": [
+                {
+                    "type": "string",
+                    "description": "The value of the key after incrementing it."
+                },
+                {
+                    "description": "Key does not exist.",
+                    "type": "null"
+                }
+            ]
         },
         "arguments": [
             {
@@ -85,6 +93,18 @@
                         "name": "px",
                         "type": "integer",
                         "token": "PX",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT",
                         "since": "10.0.0"
                     }
                 ]
