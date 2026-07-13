@@ -172,13 +172,22 @@ NODE_INFO <node-id> <address-string> <flags>
     and SET_REPLICA_OF. Flags is "nofailover" or "noflags". No shard epoch required here
     as it does not create any mutations.
 
-NODE_FAIL <node-id>
-    Mark a node as failed. Proposed by the leader when a peer exceeds
-    the node timeout without responding to heartbeats. No shard epoch here as it does not change cluster membership or leadership.
+NODE_FAIL <target-node-id> <proposer-node-id>
+    Mark a node as failed. Proposed by a shard member via the
+    replication-stream detector, or by the raft leader via AE_ACK
+    for single-node shards and whole-shard-down fallback. The
+    proposer field enables apply-time validation (see Failure
+    Detection). No shard epoch as it does not change cluster
+    membership or leadership.
 
-NODE_RECOVER <node-id>
-    Clear the FAIL flag. Proposed by the leader when it receives
-    AE_ACK from a previously failed node.
+NODE_RECOVER <target-node-id> <proposer-node-id>
+    Clear the FAIL flag. Proposed by the primary when a FAIL'd
+    replica reappears in server.replicas, by the raft leader when
+    a single-node shard sends AE_ACK, or by a replica when its
+    FAIL'd primary's replication link is restored (only when
+    failover is disabled). Apply-time validation mirrors NODE_FAIL:
+    proposer must be the leader, a non-replica recovering a replica,
+    or a replica recovering a non-replica.
 ```
 
 Ranges in SLOT_CHANGE use the same format as nodes.conf: `0-5460` or
@@ -465,16 +474,89 @@ complexity to the leader's replication logic.
 
 ## Failure Detection
 
-The leader tracks `last_ack_time` per peer, updated on every AE_ACK
-received. In the leader's cron, if a peer hasn't responded within
-`cluster-node-timeout`, the leader proposes a NODE_FAIL entry.
+Two failure detectors work in conjunction: a centralized AE_ACK-based
+detector on the raft leader, and a decentralized replication-stream
+detector on shard members. The AE_ACK detector handles single-node
+shards and the whole-shard-down fallback. The replication-stream
+detector handles multi-node shards where the data-path is the
+authoritative health signal.
 
-On apply, the FAIL flag is set on the node and slot coverage is
-rechecked, transitioning `cluster_state` to `fail` if a node with
-slots is down.
+### Centralized AE_ACK detector
 
-When a failed node comes back and sends AE_ACK, the leader proposes
-a NODE_RECOVER entry to clear the FAIL flag on all nodes.
+The raft leader tracks `last_ack_time` per peer, updated on every
+AE_ACK received. This serves two purposes:
+
+1. **Quorum freshness** (`clusterRaftLeaderHasFreshQuorum()`): if a
+   majority of peers have not ACK'd within `cluster-node-timeout`,
+   the leader steps down to prevent split-brain writes.
+
+2. **NODE_FAIL for single-node shards**: for shards with no replicas,
+   there is no replication stream to monitor. If a peer hasn't
+   responded within `cluster-node-timeout`, the leader proposes
+   NODE_FAIL. When the node comes back and sends AE_ACK, the leader
+   proposes NODE_RECOVER.
+
+**Whole-shard-down fallback:** When ALL members of a multi-node shard
+have timed out on the leader's AE_ACK tracking, no shard member is
+alive to propose NODE_FAIL via the replication-stream detector. In
+this case, the leader falls back to proposing NODE_FAIL via AE_ACK
+for each timed-out member. This only activates when no shard member
+is responsive — if any single member is still alive, it handles
+detection via the replication-stream paths below. This is needed as
+the raft leader has no other signal to represent node health of a
+shard in this scenario.
+
+### Why replication-stream-based detection is also needed
+
+For shard nodes, the actual liveness signal is replication stream
+health. A primary and its replicas communicate via the replication
+connection — if that connection is healthy, the shard is serving
+traffic correctly regardless of whether the raft leader can reach
+those nodes. This allows shard nodes to operate independently from
+raft leader partitions and avoid false positives.
+
+### Decentralized replication-stream detector
+
+For shards with a primary and one or more replicas, failure is
+detected via the data-path (replication stream). Asymmetric timeouts
+between primary and replica is set to avoid failovers in case of partition
+between primary and replica. This will also be later used as primaryship
+lease for sync replication.
+
+**Primary-side detection:** The primary iterates its cluster-state
+replicas and checks their health via two paths:
+
+1. *Connected replica (in `server.replicas`, state ONLINE)*: checks
+   `repl_ack_time` freshness. Timeout = `cluster-node-timeout`.
+
+2. *Disconnected replica (not in `server.replicas`)*: a crash causes
+   immediate TCP RST and client removal. The primary tracks the first
+   observation time (`repl_unconnected_since`) and proposes NODE_FAIL
+   after `REPL_CONNECT_GRACE_PERIOD_MS` (5 seconds). The grace period
+   allows a healthy replica time to complete its replication handshake
+   after a FAILOVER when replicas connect to the new primary.
+
+**Replica-side detection:** The replica checks `myself->replicaof`
+from cluster state and monitors replication health via
+`server.primary->last_interaction` (link up but silent) or
+`server.repl_down_since` (link dropped). Timeout = `1.5 ×
+cluster-node-timeout`. The asymmetric (longer) timeout ensures the
+primary proposes NODE_FAIL first; the replica only proposes if the
+primary failed to do so (e.g., the primary itself crashed).
+
+**Timeout summary:**
+
+| Path | Timeout | Rationale |
+|------|---------|-----------|
+| Primary: connected replica silent | cluster-node-timeout | Replica should ACK within this window |
+| Replica: primary silent/down | 1.5 × node-timeout | Let primary propose first |
+
+**Recovery:**
+- Primary-side: proposes NODE_RECOVER when a FAIL'd replica is present
+  in `server.replicas` and `repl_ack_time` is fresh.
+- Replica-side: proposes NODE_RECOVER only when failover is disabled
+  (`cluster-replica-no-failover`). Normally, a replica with a FAIL'd
+  primary should failover, not recover.
 
 ### Election timeout
 
