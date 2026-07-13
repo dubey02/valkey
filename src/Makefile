@@ -273,9 +273,9 @@ else ifeq ($(BUILD_LUA),module)
 	FINAL_CFLAGS+=-DLUA_ENABLED -DLUA_LIB=libvalkeylua.so -DSTATIC_LUA=0
 	ifeq ($(uname_S),Darwin)
 		FINAL_LDFLAGS+= -Wl,-rpath,$(PREFIX)/lib
-		FINAL_LDFLAGS+= -Wl,-rpath,$(current_dir)/modules/lua
+		FINAL_LDFLAGS+= -Wl,-rpath,"$(current_dir)"/modules/lua
 	else
-		FINAL_LDFLAGS+= -Wl,-rpath,$(PREFIX)/lib:$(current_dir)/modules/lua -Wl,--disable-new-dtags
+		FINAL_LDFLAGS+= -Wl,-rpath,$(PREFIX)/lib:"$(current_dir)"/modules/lua -Wl,--disable-new-dtags
 	endif
 else
 	# The default: building Lua as a static module.
@@ -284,11 +284,11 @@ else
 	current_dir = $(shell pwd)
 	FINAL_CFLAGS+=-DLUA_ENABLED -DSTATIC_LUA=1
 	ifeq ($(uname_S),Darwin)
-		LUA_LDFLAGS=-Wl,-export_dynamic -Wl,-force_load,$(current_dir)/modules/lua/libvalkeylua.a ../deps/lua/src/liblua.a
+		LUA_LDFLAGS=-Wl,-export_dynamic -Wl,-force_load,"$(current_dir)"/modules/lua/libvalkeylua.a ../deps/lua/src/liblua.a
 	else ifeq ($(uname_S),FreeBSD)
-		LUA_LDFLAGS=-Wl,--export-dynamic -Wl,--whole-archive $(current_dir)/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
+		LUA_LDFLAGS=-Wl,--export-dynamic -Wl,--whole-archive "$(current_dir)"/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
 	else
-		LUA_LDFLAGS=-Wl,--whole-archive $(current_dir)/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
+		LUA_LDFLAGS=-Wl,--whole-archive "$(current_dir)"/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
 	endif
 endif
 
