@@ -1,4 +1,4 @@
-start_server {tags {"hotkey"}} {
+start_server {tags {"hotkey external:skip"}} {
     # QPS accounting uses a fixed window; HOTKEYS GET reports the last
     # *completed* window. Rather than sleep a fixed time (racy: the accessed
     # window can split, or a too-long wait empties the snapshot), poll GET until
