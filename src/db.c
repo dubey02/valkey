@@ -3034,6 +3034,48 @@ int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysRes
     return 1;
 }
 
+int multiIfGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    UNUSED(cmd);
+
+    int numkeys = 0;
+    for (int i = 1; i < argc;) {
+        if (i + 1 >= argc) {
+            result->numkeys = 0;
+            return 0;
+        }
+
+        char *op = objectGetVal(argv[i + 1]);
+        if (!strcasecmp(op, "eq")) {
+            if (i + 2 >= argc) {
+                result->numkeys = 0;
+                return 0;
+            }
+            numkeys++;
+            i += 3;
+        } else if (!strcasecmp(op, "exists") || !strcasecmp(op, "notexists")) {
+            numkeys++;
+            i += 2;
+        } else {
+            result->numkeys = 0;
+            return 0;
+        }
+    }
+
+    keyReference *keys = getKeysPrepareResult(result, numkeys);
+    result->numkeys = numkeys;
+
+    for (int i = 1, j = 0; i < argc;) {
+        keys[j].pos = i;
+        keys[j].flags = CMD_KEY_RO | CMD_KEY_ACCESS;
+        j++;
+
+        char *op = objectGetVal(argv[i + 1]);
+        i += !strcasecmp(op, "eq") ? 3 : 2;
+    }
+
+    return numkeys;
+}
+
 /* See commandDbIdArgs in server.h. Returns argv[1] (the dbid).
  * Caller should free the returned array. */
 int *selectDbIdArgs(robj **argv, int argc, int *count) {

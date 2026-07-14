@@ -51,6 +51,17 @@ void freeClientMultiStateCmds(client *c) {
     c->mstate->commands = NULL;
 }
 
+void freeClientMultiStateConditions(client *c) {
+    for (int j = 0; j < c->mstate->condition_count; j++) {
+        multiCondition *cond = c->mstate->conditions + j;
+        decrRefCount(cond->key);
+        if (cond->value) decrRefCount(cond->value);
+    }
+
+    zfree(c->mstate->conditions);
+    c->mstate->conditions = NULL;
+}
+
 void freeClientMultiWatchedKeysByDB(client *c) {
     if (!c->mstate || !c->mstate->watched_keys_by_db) return;
 
@@ -69,6 +80,7 @@ void freeClientMultiState(client *c) {
     if (!c->mstate) return;
 
     freeClientMultiStateCmds(c);
+    freeClientMultiStateConditions(c);
     unwatchAllKeys(c);
     freeClientMultiWatchedKeysByDB(c);
     zfree(c->mstate);
@@ -76,14 +88,17 @@ void freeClientMultiState(client *c) {
 }
 
 void resetClientMultiState(client *c) {
-    if (!c->mstate || !c->mstate->commands) return;
+    if (!c->mstate) return;
 
-    freeClientMultiStateCmds(c);
+    if (c->mstate->commands) freeClientMultiStateCmds(c);
+    if (c->mstate->conditions) freeClientMultiStateConditions(c);
     c->mstate->count = 0;
     c->mstate->cmd_flags = 0;
     c->mstate->cmd_inv_flags = 0;
     c->mstate->argv_len_sums = 0;
     c->mstate->alloc_count = 0;
+    c->mstate->condition_count = 0;
+    c->mstate->condition_alloc_count = 0;
     c->mstate->transaction_db_id = c->db->id;
 }
 
@@ -142,6 +157,32 @@ void queueMultiCommand(client *c, uint64_t cmd_flags) {
     c->argv_len = 0;
 }
 
+static void queueMultiCondition(client *c, robj *key, robj *value, multiConditionOp op) {
+    multiCondition *cond;
+
+    if (!c->mstate) initClientMultiState(c);
+    if (c->mstate->condition_count == 0) {
+        c->mstate->conditions = zmalloc(sizeof(multiCondition) * 2);
+        c->mstate->condition_alloc_count = 2;
+    }
+    if (c->mstate->condition_count == c->mstate->condition_alloc_count) {
+        c->mstate->condition_alloc_count = c->mstate->condition_alloc_count < INT_MAX / 2 ? c->mstate->condition_alloc_count * 2 : INT_MAX;
+        c->mstate->conditions = zrealloc(c->mstate->conditions, sizeof(multiCondition) * c->mstate->condition_alloc_count);
+    }
+
+    cond = c->mstate->conditions + c->mstate->condition_count;
+    cond->key = key;
+    cond->value = value;
+    cond->dbid = c->db->id;
+    cond->op = op;
+    incrRefCount(key);
+    if (value) incrRefCount(value);
+
+    c->mstate->condition_count++;
+    c->mstate->argv_len_sums += stringObjectLen(key);
+    if (value) c->mstate->argv_len_sums += stringObjectLen(value);
+}
+
 void discardTransaction(client *c) {
     resetClientMultiState(c);
     c->flag.multi = 0;
@@ -159,11 +200,59 @@ void flagTransaction(client *c) {
     }
 }
 
-void multiCommand(client *c) {
+static void startTransaction(client *c) {
     if (!c->mstate) initClientMultiState(c);
     c->flag.multi = 1;
     c->mstate->transaction_db_id = c->db->id;
     addReply(c, shared.ok);
+}
+
+void multiCommand(client *c) {
+    startTransaction(c);
+}
+
+void multiIfCommand(client *c) {
+    if (c->argc < 3) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+
+    for (int j = 1; j < c->argc;) {
+        if (j + 1 >= c->argc) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+
+        char *op = objectGetVal(c->argv[j + 1]);
+        if (!strcasecmp(op, "eq")) {
+            if (j + 2 >= c->argc) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                return;
+            }
+            j += 3;
+        } else if (!strcasecmp(op, "exists") || !strcasecmp(op, "notexists")) {
+            j += 2;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    for (int j = 1; j < c->argc;) {
+        char *op = objectGetVal(c->argv[j + 1]);
+        if (!strcasecmp(op, "eq")) {
+            queueMultiCondition(c, c->argv[j], c->argv[j + 2], MULTI_COND_EQ);
+            j += 3;
+        } else if (!strcasecmp(op, "exists")) {
+            queueMultiCondition(c, c->argv[j], NULL, MULTI_COND_EXISTS);
+            j += 2;
+        } else {
+            queueMultiCondition(c, c->argv[j], NULL, MULTI_COND_NOTEXISTS);
+            j += 2;
+        }
+    }
+
+    startTransaction(c);
 }
 
 void discardCommand(client *c) {
@@ -190,6 +279,118 @@ void execCommandAbort(client *c, sds error) {
      * already, and didn't send any of the queued commands, now we'll just send
      * EXEC so it is clear that the transaction is over. */
     replicationFeedMonitors(c, server.monitors, c->db->id, c->argv, c->argc);
+}
+
+static int checkMultiConditions(client *c) {
+    if (!c->mstate) return C_OK;
+
+    for (int j = 0; j < c->mstate->condition_count; j++) {
+        multiCondition *cond = c->mstate->conditions + j;
+        serverDb *db = server.db[cond->dbid];
+        robj *current = lookupKeyReadWithFlags(db, cond->key, LOOKUP_NOTOUCH | LOOKUP_NOSTATS | LOOKUP_NONOTIFY);
+        switch (cond->op) {
+        case MULTI_COND_EQ:
+            if (current == NULL || current->type != OBJ_STRING || compareStringObjects(current, cond->value) != 0) {
+                return C_ERR;
+            }
+            break;
+        case MULTI_COND_EXISTS:
+            if (current == NULL) {
+                return C_ERR;
+            }
+            break;
+        case MULTI_COND_NOTEXISTS:
+            if (current != NULL) {
+                return C_ERR;
+            }
+            break;
+        default:
+            serverPanic("Unknown MULTIIF condition type");
+        }
+    }
+
+    return C_OK;
+}
+
+static int checkMultiConditionPerms(client *c) {
+    if (!c->mstate || c->mstate->condition_count == 0) return C_OK;
+
+    struct serverCommand *multiif_cmd = lookupCommandByCString("multiif");
+    serverAssert(multiif_cmd != NULL);
+    robj *cmdname = createStringObject("MULTIIF", 7);
+    robj *eq = createStringObject("EQ", 2);
+    robj *exists = createStringObject("EXISTS", 6);
+    robj *notexists = createStringObject("NOTEXISTS", 9);
+
+    for (int j = 0; j < c->mstate->condition_count; j++) {
+        multiCondition *cond = c->mstate->conditions + j;
+        robj *argv[4] = {cmdname, cond->key, NULL, NULL};
+        int argc = 0;
+        switch (cond->op) {
+        case MULTI_COND_EQ:
+            argc = 4;
+            argv[2] = eq;
+            argv[3] = cond->value;
+            break;
+        case MULTI_COND_EXISTS:
+            argc = 3;
+            argv[2] = exists;
+            break;
+        case MULTI_COND_NOTEXISTS:
+            argc = 3;
+            argv[2] = notexists;
+            break;
+        default:
+            serverPanic("Unknown MULTIIF condition type");
+        }
+
+        int acl_errpos;
+        int acl_retval = ACLCheckAllUserCommandPerm(c->user, multiif_cmd, argv, argc, cond->dbid, &acl_errpos);
+        if (acl_retval != ACL_OK) {
+            robj **saved_argv = c->argv;
+            int saved_argc = c->argc;
+            struct serverCommand *saved_cmd = c->cmd;
+
+            c->argv = argv;
+            c->argc = argc;
+            c->cmd = c->realcmd = multiif_cmd;
+            addACLLogEntry(c, acl_retval, ACL_LOG_CTX_MULTI, acl_errpos, NULL, NULL);
+
+            c->argv = saved_argv;
+            c->argc = saved_argc;
+            c->cmd = c->realcmd = saved_cmd;
+
+            char *reason;
+            switch (acl_retval) {
+            case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;
+            case ACL_DENIED_KEY: reason = "no permission to touch the specified keys"; break;
+            case ACL_DENIED_CHANNEL:
+                reason = "no permission to access one of the channels used as arguments";
+                break;
+            default: reason = "no permission"; break;
+            }
+
+            sds err = sdscatprintf(sdsempty(),
+                                   "-NOPERM ACLs rules changed between the moment the "
+                                   "transaction preconditions were accumulated and the EXEC call. "
+                                   "This MULTIIF condition is no longer allowed for the "
+                                   "following reason: %s",
+                                   reason);
+            decrRefCount(cmdname);
+            decrRefCount(eq);
+            decrRefCount(exists);
+            decrRefCount(notexists);
+            execCommandAbort(c, err);
+            sdsfree(err);
+            return C_ERR;
+        }
+    }
+
+    decrRefCount(cmdname);
+    decrRefCount(eq);
+    decrRefCount(exists);
+    decrRefCount(notexists);
+    return C_OK;
 }
 
 void execCommand(client *c) {
@@ -221,6 +422,16 @@ void execCommand(client *c) {
             addReply(c, shared.nullarray[c->resp]);
         }
 
+        discardTransaction(c);
+        return;
+    }
+
+    if (checkMultiConditionPerms(c) != C_OK) {
+        return;
+    }
+
+    if (checkMultiConditions(c) != C_OK) {
+        addReply(c, shared.nullarray[c->resp]);
         discardTransaction(c);
         return;
     }
@@ -589,5 +800,6 @@ size_t multiStateMemOverhead(client *c) {
     }
     /* Reserved memory for queued multi commands. */
     mem += c->mstate->alloc_count * sizeof(multiCmd);
+    mem += c->mstate->condition_alloc_count * sizeof(multiCondition);
     return mem;
 }

@@ -935,6 +935,19 @@ typedef struct multiCmd {
     int slot;
 } multiCmd;
 
+typedef enum multiConditionOp {
+    MULTI_COND_EQ = 0,
+    MULTI_COND_EXISTS,
+    MULTI_COND_NOTEXISTS,
+} multiConditionOp;
+
+typedef struct multiCondition {
+    robj *key;
+    robj *value;
+    int dbid;
+    multiConditionOp op;
+} multiCondition;
+
 typedef struct multiState {
     multiCmd *commands;             /* Array of MULTI commands */
     int count;                      /* Total number of MULTI commands */
@@ -944,8 +957,11 @@ typedef struct multiState {
     int cmd_inv_flags;              /* Same as cmd_flags, OR-ing the ~flags. so that it
                                        is possible to know if all the commands have a
                                        certain flag. */
-    size_t argv_len_sums;           /* mem used by all commands arguments */
+    size_t argv_len_sums;           /* mem used by queued command args and MULTIIF condition values */
     int alloc_count;                /* total number of multiCmd struct memory reserved. */
+    multiCondition *conditions;     /* Array of MULTIIF conditions */
+    int condition_count;            /* Total number of MULTIIF conditions */
+    int condition_alloc_count;      /* total number of multiCondition structs reserved. */
     list watched_keys;              /* List of watchedKey for iteration and cleanup. */
     hashtable **watched_keys_by_db; /* Per-db hashtable for O(1) watched key lookup.
                                        Array of size server.dbnum, lazily allocated.
@@ -3845,6 +3861,7 @@ int zmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult
 int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int multiIfGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
 unsigned short crc16(const char *buf, int len);
 
@@ -4088,6 +4105,7 @@ void bzpopmaxCommand(client *c);
 void bzmpopCommand(client *c);
 void zrandmemberCommand(client *c);
 void multiCommand(client *c);
+void multiIfCommand(client *c);
 void execCommand(client *c);
 void discardCommand(client *c);
 void blpopCommand(client *c);
