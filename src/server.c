@@ -3136,9 +3136,7 @@ void initServer(void) {
     if (server.maxmemory_clients != 0) initServerClientMemUsageBuckets();
 
     /* Initialization hotkey */
-    if (server.hotkey_sampling_percentage > 0) {
-        server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
-    }
+    hotkeyInit();
 }
 
 void initListeners(void) {

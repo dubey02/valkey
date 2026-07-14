@@ -3,7 +3,7 @@
  * All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
- 
+
 #include "server.h"
 
 /* ---------------------------------------------------------------------------
@@ -336,7 +336,7 @@ static int hotkeyCollectedCmpDesc(const void *a, const void *b) {
  *   qps = (count - error/2) * (100 / sampling_ratio) / window_seconds
  * Computed with integer arithmetic (the *2 keeps the error/2 exact). */
 static uint64_t hotkeyEstimateQPS(uint64_t count, uint64_t error) {
-    if (server.hotkey_sampling_percentage <= 0 || server.hotkey_window_seconds <= 0) return 0;
+    if (!hotkeyEnabled() || server.hotkey_window_seconds <= 0) return 0;
     /* midpoint*2 = 2*count - error (error <= count, so this is >= count >= 0). */
     uint64_t num = (2 * count - error) * 100;
     uint64_t den = 2ULL * (uint64_t)server.hotkey_sampling_percentage * (uint64_t)server.hotkey_window_seconds;
@@ -359,7 +359,7 @@ static int hotkeyCollectFromSS(hotkeySS *ss, hotkeyCollected *arr, int n) {
 }
 
 void hotkeysGetCommand(client *c) {
-    if (server.hotkey_sampling_percentage <= 0) {
+    if (!hotkeyEnabled()) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
@@ -407,7 +407,7 @@ void hotkeysGetCommand(client *c) {
 }
 
 void hotkeysResetCommand(client *c) {
-    if (server.hotkey_sampling_percentage <= 0) {
+    if (!hotkeyEnabled()) {
         addReplyError(c, "Hotkey detection is disabled");
         return;
     }
@@ -431,26 +431,45 @@ void hotkeysCommand(client *c) {
 }
 
 /* ===========================================================================
+ * Generic hotkey API
+ * ==========================================================================*/
+
+/* Is hot-key detection currently enabled? Detection is on whenever a non-zero
+ * sampling percentage is configured — there is no separate on/off switch. */
+int hotkeyEnabled(void) {
+    return server.hotkey_sampling_percentage > 0;
+}
+
+/* Reconcile the manager lifecycle with the current enabled state: create it
+ * when detection is enabled and absent, free it when disabled. */
+static void hotkeyManagerRefresh(void) {
+    if (hotkeyEnabled()) {
+        if (!server.hotkey_manager) server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
+    } else if (server.hotkey_manager) {
+        hotkeyManagerFree(server.hotkey_manager);
+        server.hotkey_manager = NULL;
+    }
+}
+
+/* Bring up hot-key detection at server startup (creates the manager if
+ * detection is enabled). Runtime toggling is handled by the config callbacks. */
+void hotkeyInit(void) {
+    hotkeyManagerRefresh();
+}
+
+/* ===========================================================================
  * Config callbacks
  * ==========================================================================*/
 
 int hotKeySamplingCallback(const char **err) {
     UNUSED(err);
-    if (server.hotkey_sampling_percentage > 0) {
-        if (!server.hotkey_manager)
-            server.hotkey_manager = hotkeyManagerInit(server.hotkey_top_k);
-    } else {
-        if (server.hotkey_manager) {
-            hotkeyManagerFree(server.hotkey_manager);
-            server.hotkey_manager = NULL;
-        }
-    }
+    hotkeyManagerRefresh();
     return 1;
 }
 
 int hotKeyTopKCallback(const char **err) {
     UNUSED(err);
-    if (server.hotkey_sampling_percentage <= 0) return 1;
+    if (!hotkeyEnabled()) return 1;
     /* Recreate the manager with the new K. */
     if (server.hotkey_manager) {
         hotkeyManagerFree(server.hotkey_manager);

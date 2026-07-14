@@ -4288,6 +4288,8 @@ void hotkeysResetCommand(client *c);
 /* Hotkey */
 int hotKeySamplingCallback(const char **err);
 int hotKeyTopKCallback(const char **err);
+int hotkeyEnabled(void);
+void hotkeyInit(void);
 hotkeyManager *hotkeyManagerInit(int top_k);
 void hotkeyManagerFree(hotkeyManager *manager);
 void hotkeyManagerReset(hotkeyManager *manager);

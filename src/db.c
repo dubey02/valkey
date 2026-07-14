@@ -140,7 +140,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
 
     /* If the hot key detection function is enabled and the hot key sampling rate is reached,
      * hot key statistics will be performed. */
-    if (server.hotkey_sampling_percentage > 0 && hotkeyFromRealClient() && bernoulliSampleHit(server.hotkey_sampling_percentage)) {
+    if (hotkeyEnabled() && hotkeyFromRealClient() && bernoulliSampleHit(server.hotkey_sampling_percentage)) {
         int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
         hotKeyDetection(key, hotkey_slot, db->id);
     }
@@ -502,7 +502,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Charge a write access only for a genuine client-issued DEL/UNLINK —
          * not passive expiry, eviction, the replication stream, an importing
          * client, or RDB/AOF loading. */
-        if (server.hotkey_sampling_percentage > 0 && hotkeyDeleteFromClient(flags) &&
+        if (hotkeyEnabled() && hotkeyDeleteFromClient(flags) &&
             bernoulliSampleHit(server.hotkey_sampling_percentage)) {
             int hotkey_slot = server.cluster_enabled ? keyHashSlot(objectGetVal(key), stringObjectLen(key)) : 0;
             hotKeyDetection(key, hotkey_slot, db->id);
@@ -715,7 +715,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* Empty the database structure. */
     removed = emptyDbStructure(server.db, dbnum, async, callback);
 
-    if (server.hotkey_sampling_percentage > 0) {
+    if (hotkeyEnabled()) {
         if (dbnum == -1)
             hotkeyPurgeAll();
         else
