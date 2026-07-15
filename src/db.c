@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "memory_prefetch.h"
 #include "cluster.h"
 #include "cluster_migrateslots.h"
 #include "latency.h"
@@ -872,7 +873,15 @@ void flushallCommand(client *c) {
 void delGenericCommand(client *c, int lazy) {
     int numdel = 0, j;
 
+    int prefetch_offset = server.prefetch_batch_max_size;
+    prefetchKeyRange(c->db, c->argv, 1, c->argc, 1, prefetch_offset);
+
     for (j = 1; j < c->argc; j++) {
+        int pidx = j + prefetch_offset;
+        if (pidx < c->argc) {
+            prefetchStringKey(c->db, c->argv[pidx]);
+        }
+
         if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
@@ -899,7 +908,15 @@ void existsCommand(client *c) {
     long long count = 0;
     int j;
 
+    int prefetch_offset = server.prefetch_batch_max_size;
+    prefetchKeyRange(c->db, c->argv, 1, c->argc, 1, prefetch_offset);
+
     for (j = 1; j < c->argc; j++) {
+        int pidx = j + prefetch_offset;
+        if (pidx < c->argc) {
+            prefetchStringKey(c->db, c->argv[pidx]);
+        }
+
         if (lookupKeyReadWithFlags(c->db, c->argv[j], LOOKUP_NOTOUCH)) count++;
     }
     addReplyLongLong(c, count);
