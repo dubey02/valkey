@@ -168,3 +168,55 @@ sds getListensInfoString(sds info) {
 
     return info;
 }
+/* Upgrade connection priority */
+void connUpgradePriority(connection *conn, int priority) {
+    if (!conn) return;
+    if (conn->priority == priority) return;
+
+    aeEventLoop *old_el = connGetEventLoop(conn);
+    int old_priority = conn->priority;
+    conn->priority = priority;
+    aeEventLoop *new_el = connGetEventLoop(conn);
+
+    if (conn->fd != -1 && old_el != new_el) {
+        int mask = aeGetFileEvents(old_el, conn->fd);
+        if (mask != AE_NONE) {
+            aeDeleteFileEvent(old_el, conn->fd, AE_READABLE | AE_WRITABLE);
+            if (mask & AE_READABLE)
+                aeCreateFileEvent(new_el, conn->fd, AE_READABLE, conn->type->ae_handler, conn);
+            if (mask & AE_WRITABLE)
+                aeCreateFileEvent(new_el, conn->fd, AE_WRITABLE, conn->type->ae_handler, conn);
+        }
+    }
+
+    serverLog(LL_DEBUG, "Connection fd %d qos upgraded from %s to %s", conn->fd, getConnectionPriorityName(old_priority), getConnectionPriorityName(priority));
+}
+
+/* Set connection priority */
+void connSetPriority(connection *conn, int priority) {
+    if (!conn) return;
+    if (conn->priority == priority) return;
+    conn->priority = priority;
+}
+
+/* Get connection priority */
+int connGetPriority(connection *conn) {
+    /* Always return CONN_PRIORITY_NORMAL if conn is NULL.*/
+    return conn ? conn->priority : CONN_PRIORITY_NORMAL;
+}
+
+/* Get the correct event loop for a connection based on its priority. */
+aeEventLoop *connGetEventLoop(connection *conn) {
+    if (conn && conn->priority == CONN_PRIORITY_HIGH && server.hp_el && aeGetPollFd(server.hp_el) != -1)
+        return server.hp_el;
+    return server.el;
+}
+
+/* Get connection priority name from priority value. */
+const char *getConnectionPriorityName(int priority) {
+    switch (priority) {
+    case CONN_PRIORITY_NORMAL: return "normal";
+    case CONN_PRIORITY_HIGH: return "prioritized";
+    default: return "normal";
+    }
+}

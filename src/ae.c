@@ -33,6 +33,7 @@
 #include "ae.h"
 #include "anet.h"
 #include "serverassert.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <sys/time.h>
@@ -73,6 +74,18 @@
         assert(pthread_mutex_unlock(&(eventLoop)->poll_mutex) == 0); \
     }
 
+static const int HP_EVENTS_POLL_MASK = 3;
+static const int HP_EVENTS_POLL_CHECK_EVERY_US = 1000;
+/* High Priority events will be handled via hp_event_loop */
+#define PROCESS_HP_EVENTS_IF_NEEDED(hp_event_loop, itr_cnt)                                 \
+    do {                                                                                    \
+        if ((itr_cnt & HP_EVENTS_POLL_MASK) == 0) {                                         \
+            if (ustime() - (hp_event_loop)->last_poll_us > HP_EVENTS_POLL_CHECK_EVERY_US) { \
+                aeProcessEvents((hp_event_loop), AE_FILE_EVENTS | AE_DONT_WAIT);            \
+            }                                                                               \
+        }                                                                                   \
+    } while (0)
+
 aeEventLoop *aeCreateEventLoop(int setsize) {
     aeEventLoop *eventLoop;
     int i;
@@ -92,6 +105,8 @@ aeEventLoop *aeCreateEventLoop(int setsize) {
     eventLoop->aftersleep = NULL;
     eventLoop->custompoll = NULL;
     eventLoop->flags = 0;
+    eventLoop->hp_event_loop = NULL;
+    eventLoop->last_poll_us = 0;
     /* Initialize the eventloop mutex with PTHREAD_MUTEX_ERRORCHECK type */
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
@@ -426,6 +441,7 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
         if (eventLoop->beforesleep != NULL && (flags & AE_CALL_BEFORE_SLEEP)) eventLoop->beforesleep(eventLoop);
 
         if (eventLoop->custompoll != NULL) {
+            eventLoop->last_poll_us = ustime();
             numevents = eventLoop->custompoll(eventLoop);
         } else {
             /* The eventLoop->flags may be changed inside beforesleep.
@@ -446,6 +462,7 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
             }
             /* Call the multiplexing API, will return only on timeout or when
              * some event fires. */
+            eventLoop->last_poll_us = ustime();
             numevents = aeApiPoll(eventLoop, tvp);
         }
 
@@ -458,6 +475,9 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags) {
         if (eventLoop->aftersleep != NULL && flags & AE_CALL_AFTER_SLEEP) eventLoop->aftersleep(eventLoop, numevents);
 
         for (j = 0; j < numevents; j++) {
+            if (eventLoop->hp_event_loop != NULL) {
+                PROCESS_HP_EVENTS_IF_NEEDED(eventLoop->hp_event_loop, j);
+            }
             int fd = eventLoop->fired[j].fd;
             aeFileEvent *fe = &eventLoop->events[fd];
             int mask = eventLoop->fired[j].mask;
@@ -568,4 +588,30 @@ void aeSetPollProtect(aeEventLoop *eventLoop, int protect) {
     } else {
         eventLoop->flags &= ~AE_PROTECT_POLL;
     }
+}
+
+/* Event handler for the nested high-priority event loop poll descriptor. */
+static void hpEventLoopHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
+    UNUSED(el);
+    UNUSED(fd);
+    UNUSED(mask);
+    aeEventLoop *hp_el = privdata;
+    aeProcessEvents(hp_el, AE_FILE_EVENTS | AE_DONT_WAIT);
+}
+
+/* Link a high-priority event loop to a main event loop. */
+void aeLinkHighPriorityEventLoop(aeEventLoop *eventLoop, aeEventLoop *hp_event_loop) {
+    eventLoop->hp_event_loop = hp_event_loop;
+    int hp_fd = aeGetPollFd(hp_event_loop);
+    if (hp_fd != -1) aeCreateFileEvent(eventLoop, hp_fd, AE_READABLE, hpEventLoopHandler, hp_event_loop);
+}
+
+/* Process high-priority events preemptively if needed. */
+void aeProcessHPEventsIfNeeded(aeEventLoop *hp_event_loop, int iteration) {
+    if (hp_event_loop) PROCESS_HP_EVENTS_IF_NEEDED(hp_event_loop, iteration);
+}
+
+/* Get the underlying poll file descriptor of the event loop. */
+int aeGetPollFd(aeEventLoop *eventLoop) {
+    return aeApiGetPollFd(eventLoop);
 }

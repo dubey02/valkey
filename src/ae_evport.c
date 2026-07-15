@@ -297,3 +297,8 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
 static char *aeApiName(void) {
     return "evport";
 }
+
+static int aeApiGetPollFd(aeEventLoop *eventLoop) {
+    UNUSED(eventLoop);
+    return -1;
+}

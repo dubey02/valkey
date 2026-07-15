@@ -115,6 +115,10 @@ typedef struct aeEventLoop {
     aeCustomPollProc *custompoll;
     pthread_mutex_t poll_mutex;
     int flags;
+
+    /* QoS */
+    struct aeEventLoop *hp_event_loop;
+    long long last_poll_us;
 } aeEventLoop;
 
 /* Prototypes */
@@ -143,5 +147,11 @@ int aePoll(aeEventLoop *eventLoop, struct timeval *tvp);
 int aeGetSetSize(aeEventLoop *eventLoop);
 int aeResizeSetSize(aeEventLoop *eventLoop, int setsize);
 void aeSetDontWait(aeEventLoop *eventLoop, int noWait);
+/* Link a high-priority event loop to a main event loop for nested polling. */
+void aeLinkHighPriorityEventLoop(aeEventLoop *eventLoop, aeEventLoop *hp_event_loop);
+/* Process high-priority events preemptively if needed. */
+void aeProcessHPEventsIfNeeded(aeEventLoop *hp_event_loop, int iteration);
+/* Get the underlying poll file descriptor of the event loop. */
+int aeGetPollFd(aeEventLoop *eventLoop);
 
 #endif
