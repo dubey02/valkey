@@ -27,6 +27,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "adlist.h"
 #include "server.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
@@ -39,6 +40,8 @@
 #include "io_threads.h"
 #include "module.h"
 #include "connection.h"
+#include "zmalloc.h"
+#include <stdint.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -127,6 +130,11 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
     robj *obj; /* pointer to object used for reference count management */
     sds str;   /* pointer to string to optimize memory access by I/O thread */
 } bulkStrRef;
+
+/* Thread-local pointer to the current handled_clients list being processed.
+ * Used by unlinkClient() to safely remove a client from the list if it's
+ * being freed during batch processing (e.g., via CLIENT KILL). */
+static __thread list *current_handled_clients = NULL;
 
 static void setProtocolError(const char *errstr, client *c);
 static void pauseClientsByClient(mstime_t end, int isPauseClientAll);
@@ -1946,6 +1954,16 @@ void unlinkClient(client *c) {
         }
         removeClientFromPendingCommandsBatch(c);
 
+        /* If this client is in the current handled_clients list (e.g., being freed
+         * by CLIENT KILL during batch processing), remove it to prevent use-after-free
+         * in the post-processing pass. */
+        if (current_handled_clients) {
+            listNode *ln = listSearchKey(current_handled_clients, c);
+            if (ln) {
+                listDelNode(current_handled_clients, ln);
+            }
+        }
+
         /* Check if this is a replica waiting for diskless replication (rdb pipe),
          * in which case it needs to be cleaned from that list.
          *
@@ -2268,8 +2286,12 @@ void trimClientQueryBuffer(client *c) {
 /* Perform processing of the client before moving on to processing the next client.
  * This is useful for performing operations that affect the global state but can't
  * wait until we're done with all clients. In other words, it can't wait until beforeSleep().
- * With IO threads enabled, this function offloads the write to the IO threads if possible. */
-void beforeNextClient(client *c) {
+ * With IO threads enabled, this function offloads the write to the IO threads if possible.
+ *
+ * Returns:
+ *   - C_OK if the client is still valid after this step; the caller may keep using `c`.
+ *   - C_ERR if the client was freed (e.g. CLOSE_ASAP); the caller must not dereference `c`. */
+int beforeNextClient(client *c) {
     /* Notice, this code is also called from 'processUnblockedClients'.
      * But in case of a module blocked client (see RM_Call 'K' flag) we do not reach this code path.
      * So whenever we change the code here we need to consider if we need this change on module
@@ -2304,7 +2326,7 @@ void beforeNextClient(client *c) {
      * users (see ACL LOAD). */
     if (c->flag.close_asap) {
         freeClient(c);
-        return;
+        return C_ERR;
     }
 
     updateClientMemUsageAndBucket(c);
@@ -2313,6 +2335,7 @@ void beforeNextClient(client *c) {
     if (server.aof_fsync != AOF_FSYNC_ALWAYS) {
         trySendWriteToIOThreads(c);
     }
+    return C_OK;
 }
 
 /* Free the clients marked as CLOSE_ASAP, return the number of clients
@@ -6400,11 +6423,16 @@ int processIOThreadsReadDone(void) {
     if (ProcessingEventsWhileBlocked) {
         /* When ProcessingEventsWhileBlocked we may call processIOThreadsReadDone recursively.
          * In this case, there may be some clients left in the batch waiting to be processed. */
-        processClientsCommandsBatch();
+        processClientsCommandsBatch(NULL);
     }
 
     if (listLength(server.clients_pending_io_read) == 0) return 0;
     int processed = 0;
+    /* Collect clients handled in this iteration to continue parsing any
+     * residual buffered data synchronously after batch execution (important
+     * for edge-triggered transports like RDMA). */
+    list *handled_clients = listCreate();
+    current_handled_clients = handled_clients;
     listNode *ln;
 
     listNode *next = listFirst(server.clients_pending_io_read);
@@ -6440,10 +6468,12 @@ int processIOThreadsReadDone(void) {
         /* Save the current conn state, as connUpdateState may modify it */
         int in_accept_state = (connGetState(c->conn) == CONN_STATE_ACCEPTING);
         connSetPostponeUpdateState(c->conn, 0);
-        connUpdateState(c->conn);
 
         /* In accept state, no client's data was read - stop here. */
-        if (in_accept_state) continue;
+        if (in_accept_state) {
+            connUpdateState(c->conn);
+            continue;
+        }
 
         /* On read error - stop here. */
         if (handleReadResult(c) == C_ERR) {
@@ -6467,10 +6497,14 @@ int processIOThreadsReadDone(void) {
 
         size_t list_length_before_command_execute = listLength(server.clients_pending_io_read);
         /* try to add the command to the batch */
-        int ret = addCommandToBatchAndProcessIfFull(c);
+        int ret = addCommandToBatchAndProcessIfFull(c, handled_clients);
         /* If the command was not added to the commands batch, process it immediately */
         if (ret == C_ERR) {
-            if (processPendingCommandAndInputBuffer(c) == C_OK) beforeNextClient(c);
+            if (processPendingCommandAndInputBuffer(c) == C_OK) {
+                if (beforeNextClient(c) == C_OK) {
+                    listAddNodeTail(handled_clients, c);
+                }
+            }
         }
         if (list_length_before_command_execute != listLength(server.clients_pending_io_read)) {
             /* A client was unlink from the list possibly making the next node invalid */
@@ -6478,7 +6512,18 @@ int processIOThreadsReadDone(void) {
         }
     }
 
-    processClientsCommandsBatch();
+    processClientsCommandsBatch(handled_clients);
+
+    listIter handled_li;
+    listNode *handled_ln;
+    listRewind(handled_clients, &handled_li);
+    while ((handled_ln = listNext(&handled_li))) {
+        client *c = listNodeValue(handled_ln);
+        if (!c->conn) continue;
+        connUpdateState(c->conn);
+    }
+    current_handled_clients = NULL;
+    listRelease(handled_clients);
 
     return processed;
 }
