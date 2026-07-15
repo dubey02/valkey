@@ -78,11 +78,83 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
-        test {INCRBYFLOAT replication, should not remove expire} {
-            r set test 1 EX 100
-            r incrbyfloat test 0.1
-            wait_for_ofs_sync $A $B
-            assert_equal [$A debug digest] [$B debug digest]
+        foreach {cmd init_val expected_val ttl_cmd} {
+            incr  {}   1   ttl
+            decr  100  99  ttl
+        } {
+            test "$cmd replication, should not remove expiry in seconds" {
+                if {$init_val ne {}} { r set ${cmd}extest $init_val }
+                r $cmd ${cmd}extest EX 100
+                wait_for_ofs_sync $A $B
+                assert_equal [$A get ${cmd}extest] $expected_val
+                assert_equal [$B get ${cmd}extest] $expected_val
+                assert_morethan [$A $ttl_cmd ${cmd}extest] 0
+                assert_morethan [$B $ttl_cmd ${cmd}extest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd replication, should not remove expiry in milliseconds" {
+                if {$init_val ne {}} { r set ${cmd}pxtest $init_val }
+                r $cmd ${cmd}pxtest PX 100000
+                wait_for_ofs_sync $A $B
+                assert_equal [$A get ${cmd}pxtest] $expected_val
+                assert_equal [$B get ${cmd}pxtest] $expected_val
+                assert_morethan [$A p$ttl_cmd ${cmd}pxtest] 0
+                assert_morethan [$B p$ttl_cmd ${cmd}pxtest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd with already-expired PXAT should delete existing key and return null" {
+                r set ${cmd}testalreadyexpired 5
+                assert_equal [r $cmd ${cmd}testalreadyexpired PXAT [expr {[clock milliseconds] - 10000}]] {}
+                assert_equal [r exists ${cmd}testalreadyexpired] 0
+                wait_for_ofs_sync $A $B
+                assert_equal [$A exists ${cmd}testalreadyexpired] 0
+                assert_equal [$B exists ${cmd}testalreadyexpired] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+        }
+
+        foreach {cmd amount init_val expected_val ttl_cmd pttl_cmd} {
+            incrby      1    {}  1   ttl   pttl
+            decrby      1    2   1   ttl   pttl
+            incrbyfloat 0.1  {}  {}  pttl  pttl
+        } {
+            test "$cmd replication, should not remove expiry in seconds" {
+                if {$init_val ne {}} { r set ${cmd}extest $init_val }
+                r $cmd ${cmd}extest $amount EX 100
+                wait_for_ofs_sync $A $B
+                if {$expected_val ne {}} {
+                    assert_equal [$A get ${cmd}extest] $expected_val
+                    assert_equal [$B get ${cmd}extest] $expected_val
+                }
+                assert_morethan [$A $ttl_cmd ${cmd}extest] 0
+                assert_morethan [$B $ttl_cmd ${cmd}extest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd replication, should not remove expiry in milliseconds" {
+                if {$init_val ne {}} { r set ${cmd}pxtest $init_val }
+                r $cmd ${cmd}pxtest $amount PX 100000
+                wait_for_ofs_sync $A $B
+                if {$expected_val ne {}} {
+                    assert_equal [$A get ${cmd}pxtest] $expected_val
+                    assert_equal [$B get ${cmd}pxtest] $expected_val
+                }
+                assert_morethan [$A $pttl_cmd ${cmd}pxtest] 0
+                assert_morethan [$B $pttl_cmd ${cmd}pxtest] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
+
+            test "$cmd with already-expired PXAT should delete existing key and return null" {
+                r set ${cmd}testalreadyexpired 5
+                assert_equal [r $cmd ${cmd}testalreadyexpired $amount PXAT [expr {[clock milliseconds] - 10000}]] {}
+                assert_equal [r exists ${cmd}testalreadyexpired] 0
+                wait_for_ofs_sync $A $B
+                assert_equal [$A exists ${cmd}testalreadyexpired] 0
+                assert_equal [$B exists ${cmd}testalreadyexpired] 0
+                assert_equal [$A debug digest] [$B debug digest]
+            }
         }
 
         test {GETSET replication} {

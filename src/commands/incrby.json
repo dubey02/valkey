@@ -4,7 +4,7 @@
         "complexity": "O(1)",
         "group": "string",
         "since": "1.0.0",
-        "arity": 3,
+        "arity": -3,
         "function": "incrbyCommand",
         "command_flags": [
             "WRITE",
@@ -38,8 +38,16 @@
             }
         ],
         "reply_schema": {
-            "type": "integer",
-            "description": "The value of the key after incrementing it."
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "description": "The value of the key after incrementing it."
+                },
+                {
+                    "description": "Key does not exist.",
+                    "type": "null"
+                }
+            ]
         },
         "arguments": [
             {
@@ -50,6 +58,56 @@
             {
                 "name": "increment",
                 "type": "integer"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX",
+                        "since": "10.0.0"
+                    }
+                ]
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "ex",
+                        "type": "integer",
+                        "token": "EX",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "px",
+                        "type": "integer",
+                        "token": "PX",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT",
+                        "since": "10.0.0"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT",
+                        "since": "10.0.0"
+                    }
+                ]
             }
         ]
     }

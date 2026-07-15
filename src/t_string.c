@@ -694,13 +694,40 @@ void msetexCommand(client *c) {
     addReply(c, shared.cone);
 }
 
-void incrDecrCommand(client *c, long long incr) {
-    long long value, oldvalue;
+void incrDecrCommand(client *c, long long incr, int flags, robj *expire, int unit) {
+    long long value = 0, oldvalue = 0;
+    long long milliseconds = 0;
     robj *o, *new;
 
+    if (expire &&
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK) {
+        return;
+    }
+
     o = lookupKeyWrite(c->db, c->argv[1]);
-    if (checkType(c, o, OBJ_STRING)) return;
-    if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
+
+    if ((flags & ARGS_SET_NX) && o != NULL) {
+        addReplyNull(c);
+        return;
+    }
+    if ((flags & ARGS_SET_XX) && o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* If the `milliseconds` have expired, then we don't need to set it into the
+     * database, and then wait for the active expire to delete it, it is wasteful.
+     * If the key already exists, delete it. */
+    if (expire && checkAlreadyExpired(milliseconds)) {
+        if (o) deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
+        addReplyNull(c);
+        return;
+    }
+
+    if (o) {
+        if (checkType(c, o, OBJ_STRING)) return;
+        if (getLongLongFromObjectOrReply(c, o, &value, NULL) != C_OK) return;
+    }
 
     oldvalue = value;
     if ((incr < 0 && oldvalue < 0 && incr < (LLONG_MIN - oldvalue)) ||
@@ -722,6 +749,18 @@ void incrDecrCommand(client *c, long long incr) {
             dbAdd(c->db, c->argv[1], &new);
         }
     }
+
+    if (expire) {
+        setExpire(c, c->db, c->argv[1], milliseconds);
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+
+        robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
+        robj *value_obj = createStringObjectFromLongLong(value);
+        rewriteClientCommandVector(c, 5, shared.set, c->argv[1], value_obj, shared.pxat, milliseconds_obj);
+        decrRefCount(milliseconds_obj);
+        decrRefCount(value_obj);
+    }
+
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrby", c->argv[1], c->db->id);
     server.dirty++;
@@ -729,21 +768,55 @@ void incrDecrCommand(client *c, long long incr) {
 }
 
 void incrCommand(client *c) {
-    incrDecrCommand(c, 1);
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCR, 2, c->argc, &flags, &unit, NULL, &expire, &comparison) != C_OK) {
+        return;
+    }
+
+    incrDecrCommand(c, 1, flags, expire, unit);
 }
 
 void decrCommand(client *c) {
-    incrDecrCommand(c, -1);
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCR, 2, c->argc, &flags, &unit, NULL, &expire, &comparison) != C_OK) {
+        return;
+    }
+
+    incrDecrCommand(c, -1, flags, expire, unit);
 }
 
 void incrbyCommand(client *c) {
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCRBY, 3, c->argc, &flags, &unit, NULL, &expire, &comparison) != C_OK) {
+        return;
+    }
     long long incr;
 
     if (getLongLongFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK) return;
-    incrDecrCommand(c, incr);
+    incrDecrCommand(c, incr, flags, expire, unit);
 }
 
 void decrbyCommand(client *c) {
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCRBY, 3, c->argc, &flags, &unit, NULL, &expire, &comparison) != C_OK) {
+        return;
+    }
     long long incr;
 
     if (getLongLongFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK) return;
@@ -752,14 +825,48 @@ void decrbyCommand(client *c) {
         addReplyError(c, "decrement would overflow");
         return;
     }
-    incrDecrCommand(c, -incr);
+    incrDecrCommand(c, -incr, flags, expire, unit);
 }
 
 void incrbyfloatCommand(client *c) {
-    long double incr, value;
+    robj *expire = NULL;
+    robj *comparison = NULL;
+    int unit = UNIT_SECONDS;
+    int flags = ARGS_NO_FLAGS;
+    long long milliseconds = 0;
+
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCRBY, 3, c->argc, &flags, &unit, NULL, &expire, &comparison) != C_OK) {
+        return;
+    }
+
+    if (expire &&
+        getExpireMillisecondsOrReply(c, expire, flags, unit, &milliseconds) != C_OK) {
+        return;
+    }
+
+    long double incr, value = 0.0;
     robj *o, *new;
 
     o = lookupKeyWrite(c->db, c->argv[1]);
+
+    if ((flags & ARGS_SET_NX) && o != NULL) {
+        addReplyNull(c);
+        return;
+    }
+    if ((flags & ARGS_SET_XX) && o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* If the `milliseconds` have expired, then we don't need to set it into the
+     * database, and then wait for the active expire to delete it, it is wasteful.
+     * If the key already exists, delete it. */
+    if (expire && checkAlreadyExpired(milliseconds)) {
+        if (o) deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
+        addReplyNull(c);
+        return;
+    }
+
     if (checkType(c, o, OBJ_STRING)) return;
     if (getLongDoubleFromObjectOrReply(c, o, &value, NULL) != C_OK ||
         getLongDoubleFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK)
@@ -775,6 +882,7 @@ void incrbyfloatCommand(client *c) {
         dbReplaceValue(c->db, c->argv[1], &new);
     else
         dbAdd(c->db, c->argv[1], &new);
+
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
@@ -785,7 +893,17 @@ void incrbyfloatCommand(client *c) {
      * will not create differences in replicas or after an AOF restart. */
     rewriteClientCommandArgument(c, 0, shared.set);
     rewriteClientCommandArgument(c, 2, new);
-    rewriteClientCommandArgument(c, 3, shared.keepttl);
+
+    if (expire) {
+        setExpire(c, c->db, c->argv[1], milliseconds);
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
+
+        robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
+        rewriteClientCommandVector(c, 5, shared.set, c->argv[1], new, shared.pxat, milliseconds_obj);
+        decrRefCount(milliseconds_obj);
+    } else {
+        rewriteClientCommandArgument(c, 3, shared.keepttl);
+    }
 }
 
 void appendCommand(client *c) {
