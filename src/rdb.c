@@ -740,9 +740,23 @@ int rdbGetObjectType(robj *o, int rdbver) {
         else
             serverPanic("Unknown sorted set encoding");
     case OBJ_HASH:
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK)
+        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+            if (hashTypeHasVolatileFields(o)) {
+                /* Tagged (0xF5) metadata entries are not understood by older
+                 * versions, so a listpack carrying field TTLs needs its own
+                 * RDB type, mirroring RDB_TYPE_HASH_2. For RDB 80 targets
+                 * (9.0, which understands field TTLs but not tagged
+                 * listpacks) the hash is serialized in the HASH_2 triplet
+                 * format instead. */
+                if (rdbver >= 81)
+                    return RDB_TYPE_HASH_LISTPACK_2;
+                else if (rdbver >= 80)
+                    return RDB_TYPE_HASH_2;
+                else
+                    return -1; /* can't be stored in old RDB */
+            }
             return RDB_TYPE_HASH_LISTPACK;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
             if (hashTypeHasVolatileFields(o))
                 if (rdbver >= 80)
                     return RDB_TYPE_HASH_2;
@@ -983,7 +997,37 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbt
         }
     } else if (objectGetType(o) == OBJ_HASH) {
         /* Save a hash value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK && rdbtype == RDB_TYPE_HASH_2) {
+            /* A listpack hash with field TTLs serialized for a target that
+             * understands HASH_2 but not RDB_TYPE_HASH_LISTPACK_2: write the
+             * field/value/expiry triplet format without converting the
+             * in-memory object. */
+            unsigned char *zl = objectGetVal(o);
+            unsigned char field_intbuf[LP_INTBUF_SIZE], value_intbuf[LP_INTBUF_SIZE];
+
+            if ((n = rdbSaveLen(rdb, hashTypeLength(o))) == -1) return -1;
+            nwritten += n;
+
+            unsigned char *p = lpFirst(zl);
+            while (p) {
+                int64_t flen, vlen;
+                unsigned char *field = lpGet(p, &flen, field_intbuf);
+                unsigned char *vptr = lpNext(zl, p);
+                serverAssert(vptr != NULL);
+                unsigned char *value = lpGet(vptr, &vlen, value_intbuf);
+                unsigned char *meta = lpGetMetadata(zl, vptr);
+                long long expiry = meta ? lpGetMetadataValue(meta) : EXPIRY_NONE;
+
+                if ((n = rdbSaveRawString(rdb, field, flen)) == -1) return -1;
+                nwritten += n;
+                if ((n = rdbSaveRawString(rdb, value, vlen)) == -1) return -1;
+                nwritten += n;
+                if ((n = rdbSaveMillisecondTime(rdb, expiry)) == -1) return -1;
+                nwritten += n;
+
+                p = lpNext(zl, vptr);
+            }
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
             size_t l = lpBytes((unsigned char *)objectGetVal(o));
 
             if ((n = rdbSaveRawString(rdb, objectGetVal(o), l)) == -1) return -1;
@@ -1872,9 +1916,30 @@ static int _listZiplistEntryConvertAndValidate(unsigned char *p, unsigned int he
 static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *userdata) {
     struct {
         int pairs;
+        int allow_metadata;
         long count;
+        long entries_seen;
+        long long expected_volatile;
+        long long seen_volatile;
         hashtable *fields;
     } *data = userdata;
+
+    /* Metadata (tagged) entries are only legal in hash listpacks. When allowed,
+     * skip them (they're not real field/value records); otherwise reject the
+     * listpack, since their presence in a set/zset payload indicates corruption.
+     * A tagged entry in the leading position is the aggregate header carrying
+     * the volatile-field count; every other one is a per-field expiry, tallied
+     * so the caller can cross-check the header. */
+    if (lpIsMetadata(p)) {
+        if (!data->allow_metadata) return 0;
+        if (data->entries_seen == 0)
+            data->expected_volatile = lpGetMetadataValue(p);
+        else
+            data->seen_volatile++;
+        data->entries_seen++;
+        return 1;
+    }
+    data->entries_seen++;
 
     if (data->fields == NULL) {
         data->fields = hashtableCreate(&setHashtableType);
@@ -1903,19 +1968,34 @@ static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *u
 
 /* Validate the integrity of the listpack structure and check for duplicates.
  * when `pairs` is 0, all elements need to be unique (it's a set)
- * when `pairs` is 1, odd elements need to be unique (it's a key-value map) */
-int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs) {
+ * when `pairs` is 1, odd elements need to be unique (it's a key-value map)
+ * `allow_metadata` must only be set for hash listpacks, which may carry tagged
+ * metadata (field expiration) entries; for sets/zsets it stays 0 so that such
+ * entries are treated as corruption. */
+int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int allow_metadata) {
     /* Keep track of the field names to locate duplicate ones */
     struct {
         int pairs;
+        int allow_metadata;
         long count;
+        long entries_seen;
+        long long expected_volatile; /* -1: no aggregate header present. */
+        long long seen_volatile;
         hashtable *fields; /* Initialisation at the first callback. */
-    } data = {pairs, 0, NULL};
+    } data = {pairs, allow_metadata, 0, 0, -1, 0, NULL};
 
-    int ret = lpValidateIntegrity(lp, size, _lpEntryValidation, &data);
+    int ret = lpValidateIntegrity(lp, size, _lpEntryValidation, &data, allow_metadata);
 
     /* make sure we have an even number of records. */
     if (pairs && data.count & 1) ret = 0;
+
+    /* Cross-check the aggregate volatile-count header against the per-field
+     * expiry entries actually present: a mismatch (or per-field entries with
+     * no header at all) indicates corruption. */
+    if (ret && allow_metadata) {
+        long long expected = (data.expected_volatile == -1) ? 0 : data.expected_volatile;
+        if (expected != data.seen_volatile) ret = 0;
+    }
 
     if (data.fields) hashtableRelease(data.fields);
     return ret;
@@ -2321,7 +2401,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             if (rdbtype == RDB_TYPE_LIST_QUICKLIST_2) {
                 lp = data;
                 server.stat_dump_payload_sanitizations++;
-                if (!lpValidateIntegrity(lp, encoded_len, NULL, NULL)) {
+                if (!lpValidateIntegrity(lp, encoded_len, NULL, NULL, 0)) {
                     rdbReportCorruptRDB("Listpack integrity check failed.");
                     decrRefCount(o);
                     zfree(lp);
@@ -2358,7 +2438,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
     } else if (rdbtype == RDB_TYPE_HASH_ZIPMAP || rdbtype == RDB_TYPE_LIST_ZIPLIST || rdbtype == RDB_TYPE_SET_INTSET ||
                rdbtype == RDB_TYPE_SET_LISTPACK || rdbtype == RDB_TYPE_ZSET_ZIPLIST ||
                rdbtype == RDB_TYPE_ZSET_LISTPACK || rdbtype == RDB_TYPE_HASH_ZIPLIST ||
-               rdbtype == RDB_TYPE_HASH_LISTPACK) {
+               rdbtype == RDB_TYPE_HASH_LISTPACK || rdbtype == RDB_TYPE_HASH_LISTPACK_2) {
         size_t encoded_len;
         unsigned char *encoded = rdbGenericLoadStringObject(rdb, RDB_LOAD_PLAIN, &encoded_len);
         if (encoded == NULL) return NULL;
@@ -2466,7 +2546,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             break;
         case RDB_TYPE_SET_LISTPACK:
             server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 0)) {
+            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 0, 0)) {
                 rdbReportCorruptRDB("Set listpack integrity check failed.");
                 zfree(encoded);
                 objectSetVal(o, NULL);
@@ -2524,7 +2604,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         }
         case RDB_TYPE_ZSET_LISTPACK:
             server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1)) {
+            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1, 0)) {
                 rdbReportCorruptRDB("Zset listpack integrity check failed.");
                 zfree(encoded);
                 objectSetVal(o, NULL);
@@ -2578,8 +2658,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             break;
         }
         case RDB_TYPE_HASH_LISTPACK:
+        case RDB_TYPE_HASH_LISTPACK_2: {
+            /* Tagged metadata (field TTLs) is only legal in the _2 variant;
+             * in the legacy type it indicates corruption. */
+            int allow_metadata = (rdbtype == RDB_TYPE_HASH_LISTPACK_2);
             server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1)) {
+            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1, allow_metadata)) {
                 rdbReportCorruptRDB("Hash listpack integrity check failed.");
                 zfree(encoded);
                 objectSetVal(o, NULL);
@@ -2588,13 +2672,51 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             }
             objectSetType(o, OBJ_HASH);
             objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
+
+            /* A hash that is already empty on load (e.g. an empty or corrupt
+             * dump) is skipped as an empty key, preserving historic behavior. */
             if (hashTypeLength(o) == 0) {
                 decrRefCount(o);
                 goto emptykey;
             }
 
+            /* On a primary loading a non-preamble RDB, drop any fields that are
+             * already expired relative to 'now', mirroring the RDB_TYPE_HASH_2
+             * path above. Replicas and AOF-preamble loads keep them and wait
+             * for an explicit HDEL/DEL from the primary. 'now' is 0 in the
+             * RESTORE path, so expired fields are preserved there as expected. */
+            if (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && now != 0 &&
+                hashTypeHasVolatileFields(o)) { /* O(1) header peek: skip the reap scan
+                                                 * (and its allocation) for the common
+                                                 * no-TTL hash. */
+                unsigned long nfields = hashTypeLength(o);
+                robj **expired_fields = zmalloc(sizeof(robj *) * nfields);
+                size_t nexpired = hashTypeDeleteExpiredFields(o, now, nfields, expired_fields);
+                /* Feed an HDEL to replicas for every dropped field. */
+                if (nexpired && (rdbflags & RDBFLAGS_FEED_REPL) && server.repl_backlog) {
+                    robj keyobj;
+                    initStaticStringObject(keyobj, key);
+                    for (size_t i = 0; i < nexpired; i++) {
+                        robj *argv[3] = {shared.hdel, &keyobj, expired_fields[i]};
+                        replicationFeedReplicas(dbid, argv, 3);
+                    }
+                }
+                for (size_t i = 0; i < nexpired; i++) decrRefCount(expired_fields[i]);
+                zfree(expired_fields);
+
+                /* If reaping emptied the hash, skip the key. This is distinct
+                 * from a genuinely empty key, so it gets its own error code
+                 * (and stat counter). */
+                if (hashTypeLength(o) == 0) {
+                    decrRefCount(o);
+                    if (error) *error = RDB_LOAD_ERR_ALL_ITEMS_EXPIRED;
+                    return NULL;
+                }
+            }
+
             if (hashTypeLength(o) > server.hash_max_listpack_entries) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
             break;
+        }
         default:
             /* totally unreachable */
             rdbReportCorruptRDB("Unknown RDB encoding type %d", rdbtype);
