@@ -2098,6 +2098,9 @@ int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, 
 
 /* High level API for checking if a client can execute the queued up command */
 int ACLCheckAllPerm(client *c, int *idxptr) {
+    /* AOF replay is not subject to ACLs because the commands were allowed at the
+       time they were executed */
+    if (c->id == CLIENT_ID_AOF) return ACL_OK;
     int dbid = (c->flag.multi) ? c->mstate->transaction_db_id : c->db->id;
     return ACLCheckAllUserCommandPerm(c->user, c->cmd, c->argv, c->argc, dbid, idxptr);
 }
