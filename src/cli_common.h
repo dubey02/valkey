@@ -1,5 +1,5 @@
-#ifndef __CLICOMMON_H
-#define __CLICOMMON_H
+#ifndef CLICOMMON_H
+#define CLICOMMON_H
 
 #include <valkey/valkey.h>
 #include "sds.h"
@@ -53,4 +53,4 @@ sds cliVersion(void);
 
 valkeyContext *valkeyConnectWrapper(enum valkeyConnectionType ct, const char *ip_or_path, int port, const struct timeval tv, int nonblock, int multipath);
 
-#endif /* __CLICOMMON_H */
+#endif /* CLICOMMON_H */
