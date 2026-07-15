@@ -1716,6 +1716,46 @@ typedef struct {
 } aofManifest;
 
 /*-----------------------------------------------------------------------------
+ * Hotkey definition (Space-Saving algorithm)
+ *
+ * Maintains K (key, count, error) entries. On overflow, the entry with the
+ * smallest count is evicted and replaced; the new entry's count becomes the
+ * evicted count + 1, and `error` records the maximum possible overestimate.
+ * For any tracked key, the true count is in [count - error, count].
+ *----------------------------------------------------------------------------*/
+
+/* Space-Saving entry. Counts are exact integers (sampled hits) accumulated
+ * within a fixed window; HOTKEYS GET reports the last completed window. */
+typedef struct {
+    sds key;          /* Key name */
+    size_t klen;      /* Cached key length (fast reject before memcmp) */
+    uint32_t keyhash; /* Cached key hash (fast reject before memcmp) */
+    uint64_t count;   /* Estimated count (upper bound on true count) */
+    uint64_t error;   /* Max overestimate vs. true count */
+    int dbid;         /* Database id */
+    int slot;         /* Hash slot (0 in standalone mode) */
+} hotkeySSEntry;
+
+/* Frozen-window Space-Saving top-K tracker.
+ * `entries` is the live summary being built during the current (open) window.
+ * `frozen` is an immutable snapshot of the previous, fully-completed window —
+ * that is what HOTKEYS GET reports, so a query never sees a partial window.
+ * Membership/min are found by linear scan (K is small). */
+typedef struct {
+    hotkeySSEntry *entries; /* Live window summary */
+    hotkeySSEntry *frozen;  /* Snapshot of the last completed window (read path) */
+    int capacity;           /* Max entries (K) */
+    int size;               /* Live entries */
+    int frozen_size;        /* Frozen entries */
+} hotkeySS;
+
+/* Hotkey manager: a single combined Space-Saving access summary */
+typedef struct {
+    hotkeySS *ss;             /* Combined read + write access summary */
+    uint64_t window_start_us; /* Monotonic start of the current (open) window */
+} hotkeyManager;
+
+/*-----------------------------------------------------------------------------
  * Global server state
  *----------------------------------------------------------------------------*/
 
@@ -2382,6 +2422,13 @@ struct valkeyServer {
     /* Local environment */
     char *locale_collate;
     char *debug_context; /* A free-form string that has no impact on server except being included in a crash report. */
+
+    /* Hotkey parameters */
+    int hotkey_sampling_percentage;                  /* Percentage (0-100) of key accesses sampled for hot-key detection; 0 disables it. */
+    int hotkey_top_k;                                /* Number of top keys to track per type (Space-Saving K). */
+    int hotkey_window_seconds;                       /* Length of the QPS accounting window in seconds. */
+    unsigned long long hotkey_runtime_total_sampled; /* Total number of sampled keys */
+    hotkeyManager *hotkey_manager;
 };
 
 #define MAX_KEYS_BUFFER 256
@@ -4249,6 +4296,22 @@ void lcsCommand(client *c);
 void quitCommand(client *c);
 void resetCommand(client *c);
 void failoverCommand(client *c);
+void hotkeysCommand(client *c);
+void hotkeysGetCommand(client *c);
+void hotkeysResetCommand(client *c);
+
+/* Hotkey */
+int hotKeySamplingCallback(const char **err);
+int hotKeyTopKCallback(const char **err);
+int hotkeyEnabled(void);
+void hotkeyInit(void);
+hotkeyManager *hotkeyManagerInit(int top_k);
+void hotkeyManagerFree(hotkeyManager *manager);
+void hotkeyManagerReset(hotkeyManager *manager);
+void hotkeyPurgeAll(void);
+void hotkeyPurgeSlot(int slot);
+void hotkeyPurgeDb(int dbid);
+void hotKeyDetection(robj *key, int slot, int dbid);
 
 /* Helper functions for getting database id args from argv, argc */
 int *selectDbIdArgs(robj **argv, int argc, int *count);

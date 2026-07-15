@@ -834,6 +834,7 @@ dictType sdsHashDictType = {
     .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
 };
 
+
 size_t clientHashtableTypeMetadataSize(void) {
     return sizeof(void *);
 }
@@ -1688,6 +1689,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
             flushAppendOnlyFile(0);
         }
     }
+
 
     /* Clear the paused actions state if needed. */
     updatePausedActions();
@@ -2866,6 +2868,7 @@ void resetServerStats(void) {
     server.el_cmd_cnt_max = 0;
     server.stat_active_time = 0;
     server.el_iteration_active = false;
+    server.hotkey_runtime_total_sampled = 0;
     lazyfreeResetStats();
 }
 
@@ -3143,6 +3146,9 @@ void initServer(void) {
     applyWatchdogPeriod();
 
     if (server.maxmemory_clients != 0) initServerClientMemUsageBuckets();
+
+    /* Initialization hotkey */
+    hotkeyInit();
 }
 
 void initListeners(void) {
@@ -6812,6 +6818,21 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                     db->expiry[KEYS].avg_ttl, keysvitems);
             }
         }
+    }
+
+    /* Hotkey */
+    if (all_sections || (dictFind(section_dict, "hotkey") != NULL)) {
+        if (sections++) info = sdscat(info, "\r\n");
+        info = sdscatprintf(info, "# Hotkey\r\n");
+        info = sdscatprintf(info,
+                            "hotkey_sampling_percentage:%d\r\n"
+                            "hotkey_window_seconds:%d\r\n"
+                            "hotkey_top_k:%d\r\n"
+                            "hotkey_runtime_total_sampled:%llu\r\n",
+                            server.hotkey_sampling_percentage,
+                            server.hotkey_window_seconds,
+                            server.hotkey_top_k,
+                            server.hotkey_runtime_total_sampled);
     }
 
     /* Get info from modules.
