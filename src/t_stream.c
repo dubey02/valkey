@@ -3604,6 +3604,262 @@ cleanup:
     if (ids != static_ids) zfree(ids);
 }
 
+/* XACKDEL <key> <group> [KEEPREF | DELREF | ACKED] IDS num [<ID1> <ID2> ... <IDN>]
+ *
+ * Acknowledge one or more messages and delete them if all consumer groups have
+ * ack'd. Returns an array of integers equal to the number of ids. For this int
+ * array, -1 means the message does not exist in the stream, 1 means the message
+ * was acknowledged and deleted, and 2 means the message was acknowledged but
+ * not deleted. */
+void xackdelCommand(client *c) {
+    streamCG *group = NULL;
+    robj *o = lookupKeyRead(c->db, c->argv[1]);
+    if (o) {
+        if (checkType(c, o, OBJ_STREAM)) return; /* Type error. */
+        group = streamLookupCG(objectGetVal(o), objectGetVal(c->argv[2]));
+    }
+
+    /* Check what mode is set, if any.
+     * ex. [KEEPREF | DELREF | ACKED] IDS n [ID ...]
+     */
+    int argi = 3;
+    int mode = 0; /* 0=keepref, 1=delref, 2=acked */
+    if (strcasecmp(objectGetVal(c->argv[argi]), "KEEPREF") == 0) {
+        argi += 1;
+        mode = 0;
+    } else if (strcasecmp(objectGetVal(c->argv[argi]), "DELREF") == 0) {
+        argi += 1;
+        mode = 1;
+    } else if (strcasecmp(objectGetVal(c->argv[argi]), "ACKED") == 0) {
+        argi += 1;
+        mode = 2;
+    } else if (strcasecmp(objectGetVal(c->argv[argi]), "IDS") != 0) {
+        addReplyError(c, "xackdel mode not recognized");
+        return;
+    }
+
+    /* Expect IDS token. */
+    if (strcasecmp(objectGetVal(c->argv[argi]), "IDS") != 0) {
+        addReplyError(c, "syntax error");
+        return;
+    }
+    argi++; /* past IDS */
+
+    /* Parse and validate numids: must be a positive integer. */
+    long long id_count;
+    if (getLongLongFromObject(c->argv[argi], &id_count) != C_OK || id_count <= 0) {
+        addReplyError(c, "Number of IDs must be a positive integer");
+        return;
+    }
+    argi++; /* past numids */
+
+    /* Validate numids matches remaining arg count. */
+    long long actual_ids = c->argc - argi;
+    if (id_count > actual_ids) {
+        addReplyError(c, "numids parameter must match the number of IDs provided");
+        return;
+    } else if (id_count < actual_ids) {
+        addReplyError(c, "syntax error");
+        return;
+    }
+
+    /* If missing stream or group, return -1 for each ID. */
+    if (o == NULL || group == NULL) {
+        addReplyArrayLen(c, id_count);
+        for (long long i = 0; i < id_count; i++) {
+            addReplyLongLong(c, -1);
+        }
+        return;
+    }
+
+    stream *s = objectGetVal(o);
+
+    /* Start parsing the IDs, so that we abort ASAP if there is a syntax
+     * error: the return value of this command cannot be an error in case
+     * the client successfully acknowledged some messages, so it should be
+     * executed in a "all or nothing" fashion. */
+    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+    streamID *ids = static_ids;
+    int static_resps[STREAMID_STATIC_VECTOR_LEN];
+    int *resps = static_resps;
+    if (id_count > STREAMID_STATIC_VECTOR_LEN) {
+        ids = zmalloc(sizeof(streamID) * id_count);
+        resps = zmalloc(sizeof(int) * id_count);
+    }
+    for (long long j = argi; j < c->argc; j++) {
+        if (streamParseStrictIDOrReply(c, c->argv[j], &ids[j - argi], 0, NULL) != C_OK) goto cleanup;
+
+        /* Default to 1 for ack'd and deleted. If we discover the message doesn't exist or if it is
+         * not acked by all consumers (in ACKED mode), then we change the response code. */
+        resps[j - argi] = 1;
+    }
+
+    int acked = 0;
+    int deleted = 0;
+    int first_entry = 0;
+
+    /* Fast path for KEEPREF. Since we only need to cleanup the PEL for the target
+     * group, we only need to loop over messages (and not consumers) and can set
+     * responses inline. Thus, there's a separate setup for KEEPREF vs. ACKED/DELREF*/
+    if (mode == 0 /* KEEPREF */) {
+        addReplyArrayLen(c, id_count);
+        for (long long j = 0; j < id_count; j++) {
+            int response = -1;
+            streamID *id = &ids[j];
+            unsigned char buf[sizeof(streamID)];
+            streamEncodeID(buf, id);
+
+            /* ACK for the target group (but not others) */
+            void *result;
+            if (raxFind(group->pel, buf, sizeof(buf), &result)) {
+                streamNACK *nack = result;
+                raxRemove(group->pel, buf, sizeof(buf), NULL);
+                raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                streamFreeNACK(nack);
+                response = 1;
+                acked++;
+
+                /* Delete the message */
+                if (streamDeleteItem(s, id)) {
+                    deleted++;
+                }
+
+                /* We want to know if the first entry in the stream was deleted
+                 * so we can later set the new one. */
+                if (streamCompareID(id, &s->first_id) == 0) {
+                    first_entry = 1;
+                }
+
+                /* Update the stream's maximal tombstone if needed. */
+                if (streamCompareID(id, &s->max_deleted_entry_id) > 0) {
+                    s->max_deleted_entry_id = *id;
+                }
+            }
+
+            addReplyLongLong(c, response);
+        }
+
+        goto sync;
+    }
+
+    /* For ACKED & DELREF modes, we loop for each consumer then for each message,
+     * because iterating this way is faster than by message > by consumer both
+     * because iterating over consumers is slower than messages, and because
+     * this allows us to skip some inner loops once a final response is determined
+     * for a message. */
+    if (s->cgroups != NULL) {
+        int first_loop = 1;
+        raxIterator ri_cgroups;
+        raxStart(&ri_cgroups, s->cgroups);
+        raxSeek(&ri_cgroups, "^", NULL, 0);
+        while (raxNext(&ri_cgroups)) {
+            streamCG *cg = ri_cgroups.data;
+
+            for (long long j = 0; j < id_count; j++) {
+                /* Skip if resp is already final. For resps[j] == 2 we still need
+                 * to process the target group to remove its PEL entry. */
+                int is_target = (cg == group);
+                if (resps[j] == -1 || (resps[j] == 2 && !is_target)) {
+                    continue;
+                }
+
+                streamID *id = &ids[j];
+                unsigned char buf[sizeof(streamID)];
+                streamEncodeID(buf, id);
+
+                /* Message hasn't been delivered to this group yet. */
+                if (streamCompareID(id, &cg->last_id) > 0) {
+                    if (!streamEntryExists(s, id)) {
+                        resps[j] = -1;
+                    } else if (mode == 2 /* ACKED */) {
+                        /* Target group hasn't received it: can't ack.
+                         * Non-target hasn't claimed it: acked but can't delete yet. */
+                        resps[j] = is_target ? -1 : 2;
+                    }
+                    continue;
+                }
+
+                void *result;
+                if (raxFind(cg->pel, buf, sizeof(buf), &result)) {
+                    if (is_target || mode == 1 /* DELREF */) {
+                        /* Remove from this group's PEL (target always; DELREF removes all). */
+                        streamNACK *nack = result;
+                        raxRemove(cg->pel, buf, sizeof(buf), NULL);
+                        raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                        streamFreeNACK(nack);
+                        acked++;
+                    } else if (mode == 2 /* ACKED */) {
+                        resps[j] = 2; /* Another group still has a pending reference. */
+                    }
+                    /* KEEPREF (!is_target && mode == 0): leave other groups' PEL alone. */
+                } else {
+                    if (is_target && mode == 2 /* ACKED */) {
+                        resps[j] = -1; /* Target group didn't have this message pending. */
+                    } else if (first_loop && !streamEntryExists(s, id)) {
+                        resps[j] = -1; /* Message does not exist in stream. */
+                    }
+                }
+            }
+
+            first_loop = 0;
+        }
+        raxStop(&ri_cgroups);
+    }
+
+    /* For ACKED & DELREF modes, respond with array of counts */
+    addReplyArrayLen(c, id_count);
+    for (long long j = 0; j < id_count; j++) {
+        /* Delete the message if needed. */
+        if (resps[j] == 1) {
+            streamID *id = &ids[j];
+            if (streamDeleteItem(s, id)) {
+                deleted++;
+            }
+
+            /* We want to know if the first entry in the stream was deleted
+             * so we can later set the new one. */
+            if (streamCompareID(id, &s->first_id) == 0) {
+                first_entry = 1;
+            }
+
+            /* Update the stream's maximal tombstone if needed. */
+            if (streamCompareID(id, &s->max_deleted_entry_id) > 0) {
+                s->max_deleted_entry_id = *id;
+            }
+        }
+
+        addReplyLongLong(c, resps[j]);
+    }
+
+sync:
+    /* Update the stream's first ID. */
+    if (deleted) {
+        if (s->length == 0) {
+            s->first_id.ms = 0;
+            s->first_id.seq = 0;
+        } else if (first_entry) {
+            streamGetEdgeID(s, 1, 1, &s->first_id);
+        }
+    }
+
+    /* Propagate the write if needed. */
+    if (deleted) {
+        signalModifiedKey(c, c->db, c->argv[1]);
+        notifyKeyspaceEvent(NOTIFY_STREAM, "xdel", c->argv[1], c->db->id);
+        server.dirty += deleted;
+    }
+
+    /* PEL entries were removed even without stream deletion; mark dirty so
+     * the command is propagated to replicas and written to AOF. */
+    if (acked) {
+        server.dirty += acked;
+    }
+
+cleanup:
+    if (ids != static_ids) zfree(ids);
+    if (resps != static_resps) zfree(resps);
+}
+
 /* General form: XTRIM <key> [... options ...]
  *
  * List of options:
