@@ -6922,6 +6922,17 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) call_flags |= CMD_CALL_PROPAGATE_AOF;
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) call_flags |= CMD_CALL_PROPAGATE_REPL;
     }
+
+    /* Reject execution if the command accesses uncommitted (dirty) keys. */
+    char *pre_script_err = validateScriptForReplyBlocking(c);
+    if (pre_script_err != NULL) {
+        if (error_as_call_replies) {
+            reply_error_msg = sdsnew(pre_script_err);
+        }
+        errno = EBUSY;
+        goto cleanup;
+    }
+
     call(c, call_flags);
 
     /* Propagate database changes from the temporary client back to the context client
@@ -6972,7 +6983,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     }
 
 cleanup:
-    if ((flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) && errno) {
+    if ((flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) && errno && reply_error_msg) {
         afterErrorReply(c, reply_error_msg, sdslen(reply_error_msg), 0);
         incrCommandStatsOnError(c->cmd, ERROR_COMMAND_REJECTED);
     }
