@@ -13,14 +13,32 @@
 #include "io_threads.h"
 
 typedef enum {
-    PREFETCH_ENTRY, /* Initial state, prefetch entries associated with the given key's hash */
-    PREFETCH_VALUE, /* prefetch the value object of the entry found in the previous step */
-    PREFETCH_DONE   /* Indicates that prefetching for this key is complete */
+    PREFETCH_ENTRY,        /* Initial state, prefetch entries associated with the given key's hash */
+    PREFETCH_VALUE,        /* prefetch the value object of the entry found in the previous step */
+    PREFETCH_VALUE_NESTED, /* nested prefetch of inner hashtable for hash/zset types */
+    PREFETCH_DONE          /* Indicates that prefetching for this key is complete */
 } PrefetchState;
+
+typedef enum {
+    NESTED_PREFETCH_HEADER, /* Prefetch val->ptr (data structure header) */
+    NESTED_PREFETCH_INIT,   /* Init incremental find on inner hashtable */
+    NESTED_PREFETCH_STEP,   /* Step through incremental find */
+    NESTED_PREFETCH_VALUE,  /* Prefetch the found entry's value (non-embedded only) */
+} NestedPrefetchPhase;
 
 typedef struct KeyPrefetchInfo {
     PrefetchState state; /* Current state of the prefetch operation */
     hashtableIncrementalFindState hashtab_state;
+    /* Fields for nested prefetching of inner hashtables (hash/zset) */
+    robj **argv;           /* argv of the command that owns this key */
+    int argc;              /* argc of the command that owns this key */
+    int member_key_index;  /* argv index of the first field/member */
+    int member_key_step;   /* stride between fields (1 = consecutive, 2 = interleaved) */
+    int member_key_count;  /* max fields to prefetch (-1 = all remaining) */
+    int current_field_idx; /* current argv index being prefetched */
+    hashtable *inner_ht;   /* cached inner hashtable pointer */
+    NestedPrefetchPhase nested_phase;
+    hashtableIncrementalFindState inner_hashtab_state;
 } KeyPrefetchInfo;
 
 /* PrefetchCommandsBatch structure holds the state of the current batch of client commands being processed. */
@@ -34,6 +52,11 @@ typedef struct PrefetchCommandsBatch {
     int *slots;                     /* Array of slots for each key */
     void **keys;                    /* Array of keys to prefetch in the current batch */
     client **clients;               /* Array of clients in the current batch */
+    robj ***key_argv;               /* Per-key argv pointer (correct for queued commands) */
+    int *key_argc;                  /* Per-key argc (correct for queued commands) */
+    int *key_member_indices;        /* member_key_index from cmd for each key (0 = no nested prefetch) */
+    int *key_member_steps;          /* member_key_step from cmd for each key */
+    int *key_member_counts;         /* member_key_count from cmd for each key */
     hashtable **keys_tables;        /* Main table for each key */
     KeyPrefetchInfo *prefetch_info; /* Prefetch info for each key */
 } PrefetchCommandsBatch;
@@ -46,6 +69,11 @@ void freePrefetchCommandsBatch(void) {
     }
 
     zfree(batch->clients);
+    zfree(batch->key_argv);
+    zfree(batch->key_argc);
+    zfree(batch->key_member_indices);
+    zfree(batch->key_member_steps);
+    zfree(batch->key_member_counts);
     zfree(batch->keys);
     zfree(batch->keys_tables);
     zfree(batch->slots);
@@ -65,6 +93,11 @@ void prefetchCommandsBatchInit(void) {
     batch = zcalloc(sizeof(PrefetchCommandsBatch));
     batch->max_prefetch_size = max_prefetch_size;
     batch->clients = zcalloc(max_prefetch_size * sizeof(client *));
+    batch->key_argv = zcalloc(max_prefetch_size * sizeof(robj **));
+    batch->key_argc = zcalloc(max_prefetch_size * sizeof(int));
+    batch->key_member_indices = zcalloc(max_prefetch_size * sizeof(int));
+    batch->key_member_steps = zcalloc(max_prefetch_size * sizeof(int));
+    batch->key_member_counts = zcalloc(max_prefetch_size * sizeof(int));
     batch->keys = zcalloc(max_prefetch_size * sizeof(void *));
     batch->keys_tables = zcalloc(max_prefetch_size * sizeof(hashtable *));
     batch->slots = zcalloc(max_prefetch_size * sizeof(int));
@@ -105,6 +138,9 @@ static KeyPrefetchInfo *getNextPrefetchInfo(void) {
     return NULL;
 }
 
+/* Initialize per-key prefetch state for the current batch: reset each key's
+ * state machine, copy the owning command's argv/argc and member-key parameters,
+ * and start an incremental find for the key in the main hashtable. */
 static void initBatchInfo(hashtable **tables) {
     /* Initialize the prefetch info */
     for (size_t i = 0; i < batch->key_count; i++) {
@@ -115,24 +151,50 @@ static void initBatchInfo(hashtable **tables) {
             continue;
         }
         info->state = PREFETCH_ENTRY;
+        info->argv = batch->key_argv[i];
+        info->argc = batch->key_argc[i];
+        info->member_key_index = batch->key_member_indices[i];
+        info->member_key_step = batch->key_member_steps[i];
+        info->member_key_count = batch->key_member_counts[i];
+        info->current_field_idx = 0;
+        info->inner_ht = NULL;
+        info->nested_phase = NESTED_PREFETCH_HEADER;
         hashtableIncrementalFindInit(&info->hashtab_state, tables[i], batch->keys[i]);
     }
 }
 
+/* Check if a key is eligible for nested prefetch: the command declares a member
+ * field (member_key_index) present in argv, and the value is a hash/zset whose
+ * inner hashtable we can walk. */
+static inline int canNestedPrefetch(KeyPrefetchInfo *info, robj *val) {
+    return info->member_key_index > 0 && info->argc > info->member_key_index &&
+           (val->encoding == OBJ_ENCODING_HASHTABLE || val->encoding == OBJ_ENCODING_SKIPLIST);
+}
+
+/* Advance the main-hashtable find for a key. Once the entry is located,
+ * decide the next state: transition to nested prefetch for eligible hash/zset
+ * values, fall through to value prefetch for strings, or mark the key done. */
 static void prefetchEntry(KeyPrefetchInfo *info) {
     if (hashtableIncrementalFindStep(&info->hashtab_state)) {
         /* Not done yet */
         moveToNextKey();
     } else if (server.io_threads_num >= server.min_io_threads_copy_avoid) {
-        /* Copy avoidance should be more efficient without value prefetch
-         * starting certain number of I/O threads */
-        markKeyAsdone(info);
+        /* Copy avoidance skips PREFETCH_VALUE for strings, but we still want
+         * nested prefetch for hash/zset inner hashtables. Check if applicable. */
+        void *entry;
+        if (hashtableIncrementalFindGetResult(&info->hashtab_state, &entry) && canNestedPrefetch(info, entry)) {
+            info->state = PREFETCH_VALUE_NESTED;
+        } else {
+            markKeyAsdone(info);
+        }
     } else {
         info->state = PREFETCH_VALUE;
     }
 }
 
-/* Prefetch the entry's value. If the value is found.*/
+/* Prefetch the entry's value object. For strings, prefetch the value data; for
+ * hash/zset values, transition to the nested-prefetch path to walk the inner
+ * hashtable. */
 static void prefetchValue(KeyPrefetchInfo *info) {
     void *entry;
     if (hashtableIncrementalFindGetResult(&info->hashtab_state, &entry)) {
@@ -140,9 +202,103 @@ static void prefetchValue(KeyPrefetchInfo *info) {
         if (val->encoding == OBJ_ENCODING_RAW && val->type == OBJ_STRING) {
             valkey_prefetch(objectGetVal(val));
         }
+        /* For types with inner hashtables, transition to nested prefetch */
+        if (canNestedPrefetch(info, val)) {
+            info->state = PREFETCH_VALUE_NESTED;
+            return;
+        }
     }
 
     markKeyAsdone(info);
+}
+
+/* Advance to the next field for multi-field commands, or mark the key done. */
+static void nestedPrefetchAdvance(KeyPrefetchInfo *info) {
+    int next_idx = info->current_field_idx + info->member_key_step;
+    int fields_done = (next_idx - info->member_key_index) / info->member_key_step;
+    if (next_idx < info->argc &&
+        (info->member_key_count < 0 || fields_done < info->member_key_count)) {
+        info->current_field_idx = next_idx;
+        info->nested_phase = NESTED_PREFETCH_INIT;
+        moveToNextKey();
+        return;
+    }
+    markKeyAsdone(info);
+}
+
+/* Nested prefetch: walk the inner hashtable for hash/zset types using a phased
+ * approach (HEADER -> INIT -> STEP [-> VALUE]) to amortize cache misses across
+ * commands in the batch. Supports multiple fields via member_key_step/count.
+ * The VALUE phase runs only for non-embedded hash values. */
+static void prefetchValueNested(KeyPrefetchInfo *info) {
+    void *entry;
+    if (!hashtableIncrementalFindGetResult(&info->hashtab_state, &entry)) {
+        markKeyAsdone(info);
+        return;
+    }
+    robj *val = entry;
+
+    switch (info->nested_phase) {
+    case NESTED_PREFETCH_HEADER:
+        /* Phase 1: Prefetch the data structure header (val->ptr) */
+        valkey_prefetch(objectGetVal(val));
+        info->nested_phase = NESTED_PREFETCH_INIT;
+        info->current_field_idx = info->member_key_index;
+        moveToNextKey();
+        return;
+
+    case NESTED_PREFETCH_INIT: {
+        /* Phase 2: Header is warm. Get inner hashtable and init incremental find. */
+        if (!info->inner_ht) {
+            if (val->encoding == OBJ_ENCODING_HASHTABLE) {
+                info->inner_ht = objectGetVal(val);
+            } else if (val->encoding == OBJ_ENCODING_SKIPLIST) {
+                zset *zs = objectGetVal(val);
+                info->inner_ht = zs->ht;
+            }
+            if (!info->inner_ht || hashtableSize(info->inner_ht) == 0) {
+                markKeyAsdone(info);
+                return;
+            }
+        }
+        hashtableIncrementalFindInit(&info->inner_hashtab_state, info->inner_ht,
+                                     objectGetVal(info->argv[info->current_field_idx]));
+        info->nested_phase = NESTED_PREFETCH_STEP;
+        moveToNextKey();
+        return;
+    }
+
+    case NESTED_PREFETCH_STEP:
+        /* Phase 3: Step through the inner hashtable find */
+        if (hashtableIncrementalFindStep(&info->inner_hashtab_state)) {
+            moveToNextKey();
+            return;
+        }
+        /* Only non-embedded hash values have a separate value pointer worth
+         * prefetching; embedded values and zset/set skip the VALUE phase. */
+        if (val->type == OBJ_HASH) {
+            void *inner_entry;
+            if (hashtableIncrementalFindGetResult(&info->inner_hashtab_state, &inner_entry) && inner_entry &&
+                !entryHasEmbeddedValue(inner_entry)) {
+                info->nested_phase = NESTED_PREFETCH_VALUE;
+                moveToNextKey();
+                return;
+            }
+        }
+        nestedPrefetchAdvance(info);
+        return;
+
+    case NESTED_PREFETCH_VALUE: {
+        /* Phase 4: Prefetch the found hash entry's (non-embedded) value. */
+        void *inner_entry;
+        if (hashtableIncrementalFindGetResult(&info->inner_hashtab_state, &inner_entry) && inner_entry) {
+            char *value = entryGetValue(inner_entry, NULL);
+            if (value) valkey_prefetch(value);
+        }
+        nestedPrefetchAdvance(info);
+        return;
+    }
+    }
 }
 
 /* Prefetch hashtable data for an array of keys.
@@ -162,6 +318,7 @@ static void hashtablePrefetch(hashtable **tables) {
         switch (info->state) {
         case PREFETCH_ENTRY: prefetchEntry(info); break;
         case PREFETCH_VALUE: prefetchValue(info); break;
+        case PREFETCH_VALUE_NESTED: prefetchValueNested(info); break;
         default: serverPanic("Unknown prefetch state %d", info->state);
         }
     }
@@ -251,6 +408,13 @@ static void addCommandToBatch(struct serverCommand *cmd, robj **argv, int argc, 
         batch->keys[batch->key_count] = argv[result.keys[i].pos];
         batch->slots[batch->key_count] = slot >= 0 ? slot : 0;
         batch->keys_tables[batch->key_count] = kvstoreGetHashtable(db->keys, batch->slots[batch->key_count]);
+        batch->key_argv[batch->key_count] = argv;
+        batch->key_argc[batch->key_count] = argc;
+        batch->key_member_indices[batch->key_count] = cmd->member_key_index;
+        /* Normalize defaults: step 0 -> 1 (consecutive), count 0 -> 1 (single
+         * member). Variadic commands declare count -1 ("all remaining") explicitly. */
+        batch->key_member_steps[batch->key_count] = cmd->member_key_step ? cmd->member_key_step : 1;
+        batch->key_member_counts[batch->key_count] = cmd->member_key_count ? cmd->member_key_count : 1;
         batch->key_count++;
     }
     getKeysFreeResult(&result);
